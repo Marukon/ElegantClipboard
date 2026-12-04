@@ -15,6 +15,7 @@ dependencies = [
  "embed-resource",
  "fontdb",
  "gpui-kit",
+ "gpui-kit-markdown-editor",
  "gtk",
  "htmd",
  "image",
@@ -23,6 +24,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "png 0.17.16",
  "raw-window-handle",
+ "resvg 0.46.0",
  "tempfile",
  "tracing",
  "tracing-subscriber",
@@ -937,8 +939,10 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "html5ever 0.40.1",
+ "markdown",
  "parking_lot",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -954,6 +958,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "block2 0.6.2",
+ "chrono",
  "clipboard-core",
  "clipboard-rs",
  "clipboard-win",
@@ -972,7 +977,9 @@ dependencies = [
  "url",
  "windows 0.62.2",
  "windows-core 0.62.2",
+ "winreg",
  "x11rb",
+ "xkeysym",
 ]
 
 [[package]]
@@ -2859,6 +2866,17 @@ dependencies = [
  "rust-embed",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+]
+
+[[package]]
+name = "gpui-kit-markdown-editor"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "274c50fbbdb3bcb86f6f84d9add24bb94b29309cf15e2f1ec6de8b37916dedf1"
+dependencies = [
+ "gpui-kit",
+ "markdown",
+ "unicode-segmentation",
 ]
 
 [[package]]

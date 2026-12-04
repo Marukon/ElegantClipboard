@@ -1,23 +1,20 @@
 use super::*;
-use gpui_kit::component::notification::Notification;
 
 impl ClipboardView {
     pub(super) fn editor_pending(&self) -> bool {
         self.editor_save_pending || self.note_save_pending
     }
 
-    fn editor_draft_dirty(&self, cx: &App) -> bool {
-        self.note_original
-            .as_ref()
-            .is_some_and(|original| self.note_input.read(cx).text() != original)
+    pub(super) fn editor_draft_dirty(&self, cx: &App) -> bool {
+        self.todo_details_dirty
+            || self
+                .note_original
+                .as_ref()
+                .is_some_and(|original| self.note_input.read(cx).text() != original)
             || self
                 .editor_input
                 .as_ref()
-                .is_some_and(|(input, original)| input.read(cx).text() != original)
-            || self
-                .todo_draft
-                .as_ref()
-                .is_some_and(|draft| draft.id.is_none() && draft.kind != MemoKind::Todo)
+                .is_some_and(|document| document.read(cx).is_dirty(cx))
     }
 
     pub(super) fn editor_draft_blocker(&self, cx: &App) -> Option<&'static str> {
@@ -49,12 +46,30 @@ impl ClipboardView {
                 }
                 native_window::raise_front(window);
                 native_window::activate_for_input(window);
-                window.push_notification(Notification::warning(message), cx);
+                ClipboardView::show_desktop_notice(message, cx);
             });
         });
     }
 
     pub(super) fn prepare_app_exit(&self, cx: &mut Context<Self>) -> bool {
+        #[cfg(windows)]
+        if self.win_v_change.is_some() {
+            let owner = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = owner.update(cx, |view, cx| {
+                    view.set_feedback_message(
+                        tr(
+                            view.language,
+                            "正在切换 Win+V，请等待资源管理器重启完成。",
+                            "Win+V is changing. Wait for File Explorer to restart.",
+                        )
+                        .into(),
+                    );
+                    cx.notify();
+                });
+            });
+            return false;
+        }
         if let Some(message) = self.editor_draft_blocker(cx) {
             self.reveal_editor(message, cx);
             return false;
@@ -72,7 +87,7 @@ impl ClipboardView {
             return true;
         }
         if let Some(message) = self.editor_draft_blocker(cx) {
-            window.push_notification(Notification::warning(message), cx);
+            Self::show_desktop_notice(message, cx);
             return false;
         }
         self.close_editor(window, cx)
@@ -91,7 +106,7 @@ impl ClipboardView {
             return if note {
                 self.close_editor(window, cx)
             } else {
-                self.close_content_editor_from_window(cx)
+                self.close_content_editor_from_window(window, cx)
             };
         }
         self.editor_discard_open = true;
@@ -142,7 +157,8 @@ impl ClipboardView {
                                     let _ = discard_owner.update(cx, |view, cx| {
                                         if note {
                                             view.close_editor(window, cx);
-                                        } else if view.close_content_editor_from_window(cx) {
+                                        } else if view.close_content_editor_from_window(window, cx)
+                                        {
                                             window.remove_window();
                                         }
                                     });
@@ -160,6 +176,7 @@ impl ClipboardView {
         self.editor_discard_open = false;
         self.note_original = None;
         self.todo_draft = None;
+        self.todo_details_dirty = false;
         self.editor_source_hash = None;
         self.editor_error = None;
     }
@@ -258,15 +275,17 @@ impl ClipboardView {
             return true;
         }
         let note = self.note_original.is_some();
-        self.release_editor_session();
-        if let Some(handle) = self.editor_window.take() {
+        if let Some(handle) = self.editor_window {
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, editor_window, _| editor_window.remove_window());
             });
-        } else if note {
-            self.note_input
-                .update(cx, |input, cx| input.set_value("", window, cx));
-            window.close_dialog(cx);
+        } else {
+            self.release_editor_session();
+            if note {
+                self.note_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                window.close_dialog(cx);
+            }
         }
         if !window.has_active_dialog(cx) {
             window.focus(&self.list_focus, cx);
@@ -351,7 +370,13 @@ impl ClipboardView {
         {
             return;
         }
-        let Some(item) = self.history.items.iter().find(|item| item.id == id) else {
+        let Some(item) = self
+            .history
+            .items
+            .iter()
+            .flatten()
+            .find(|item| item.id == id)
+        else {
             return;
         };
         if text && !item.kind().is_some_and(|kind| kind.is_text_like()) {
@@ -369,7 +394,7 @@ impl ClipboardView {
             if !self.send(Command::EditContent { id, generation }, cx) {
                 self.editor.apply(id, generation, Err(self.message.clone()));
             }
-            self.open_content_editor(id, window, cx);
+            self.open_editor_window(window, cx, None);
         } else {
             self.note_original = Some(self.note_input.update(cx, |input, cx| {
                 input.set_value(note, window, cx);
@@ -452,6 +477,10 @@ impl ClipboardView {
         cx.defer_in(window, |view, window, cx| {
             view.note_input
                 .update(cx, |input, cx| input.focus(window, cx));
+            #[cfg(windows)]
+            if !window.is_window_active() {
+                native_window::activate_for_input(window);
+            }
         });
     }
 }

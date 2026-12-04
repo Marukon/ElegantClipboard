@@ -1,4 +1,22 @@
 use super::*;
+use std::ops::Range;
+
+const SECTION_HEIGHT: f32 = 30.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TodoSection {
+    Incomplete,
+    Completed,
+}
+
+impl TodoSection {
+    pub(super) fn label(self, language: LanguagePreference) -> &'static str {
+        match self {
+            Self::Incomplete => tr(language, "未完成", "Incomplete"),
+            Self::Completed => tr(language, "已完成", "Completed"),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct TodoListLayout {
@@ -7,23 +25,56 @@ pub(super) struct TodoListLayout {
     pub indexes: HashMap<i64, usize>,
     pub sizes: Rc<Vec<gpui_kit::Size<Pixels>>>,
     pub offsets: Vec<Pixels>,
-    pub heights: HashMap<i64, f32>,
-    pub geometry_dirty: bool,
+    pub drag_offsets: Vec<Pixels>,
+    // Pinned then unpinned within each status section.
+    order_ends: [usize; 4],
+    order_sources: [Vec<usize>; 4],
+    row_heights: HashMap<i64, Pixels>,
+    heights_dirty: bool,
+    expansion: Option<(i64, Pixels)>,
     filter_dirty: bool,
     query: String,
     show_completed: bool,
     key: Option<LayoutKey>,
 }
 
-#[derive(PartialEq)]
 struct LayoutKey {
-    width: Pixels,
     rem: Pixels,
-    density: CardDensity,
-    max_lines: u8,
-    show_created: bool,
-    show_edited: bool,
-    fonts: FontPreference,
+    font_family: String,
+    card: MemoCardLayout,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct MemoCardLayout {
+    pub(super) density: CardDensity,
+    pub(super) font_size: u8,
+    max_card_height: f32,
+}
+
+impl MemoCardLayout {
+    pub(super) fn max_row_height(self) -> Pixels {
+        px(self.max_card_height + 2. * visual::card_spacing(self.density))
+    }
+
+    pub(super) fn estimated_row_height(self) -> Pixels {
+        px(visual::row_height_for_body(
+            self.density,
+            f32::from(self.font_size) * visual::COPY_LINE_HEIGHT,
+        ))
+    }
+
+    pub(super) fn title_height(self) -> Pixels {
+        px(f32::from(self.font_size) * visual::COPY_LINE_HEIGHT)
+    }
+
+    pub(super) fn body_height(self, row_height: Pixels, has_title: bool) -> Pixels {
+        let title_and_gap = if has_title {
+            self.title_height() + px(visual::card_spacing(self.density))
+        } else {
+            px(0.)
+        };
+        (row_height - px(visual::row_height_for_body(self.density, 0.)) - title_and_gap).max(px(0.))
+    }
 }
 
 impl TodoListLayout {
@@ -35,24 +86,111 @@ impl TodoListLayout {
         !self.filter_dirty
     }
 
+    pub(super) fn record_row_height(&mut self, id: i64, height: Pixels) -> bool {
+        if height <= px(0.) || self.row_heights.get(&id) == Some(&height) {
+            return false;
+        }
+        self.row_heights.insert(id, height);
+        // Rebuild once after all visible rows have reported their bounds.
+        !std::mem::replace(&mut self.heights_dirty, true)
+    }
+
+    pub(super) fn retain_row_heights(&mut self, before: &[Todo], after: &[Todo]) {
+        if !self.row_heights.is_empty() {
+            let next: HashMap<_, _> = after
+                .iter()
+                .map(|todo| (todo.id, (todo.title.is_empty(), todo.text.as_str())))
+                .collect();
+            for todo in before {
+                if next.get(&todo.id).copied() != Some((todo.title.is_empty(), todo.text.as_str()))
+                {
+                    self.row_heights.remove(&todo.id);
+                }
+            }
+        }
+        self.invalidate_filter();
+    }
+
+    fn row_height(&self, id: i64, card: MemoCardLayout) -> Pixels {
+        if let Some((expanded, height)) = self.expansion
+            && expanded == id
+        {
+            height
+        } else {
+            self.row_heights
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| card.estimated_row_height())
+        }
+    }
+
     fn sync_filter(&mut self, todos: &[Todo], query: &str, show_completed: bool) {
         self.query.clear();
         self.query.push_str(query);
         self.show_completed = show_completed;
         let normalized = query.to_lowercase();
+        for bucket in &mut self.order_sources {
+            bucket.clear();
+        }
+        for (source, todo) in todos.iter().enumerate() {
+            let completed = todo.status.is_finished();
+            if !show_completed && completed {
+                continue;
+            }
+            if !normalized.is_empty()
+                && !todo.title.to_lowercase().contains(&normalized)
+                && !todo.text.to_lowercase().contains(&normalized)
+            {
+                continue;
+            }
+            let ordinal = usize::from(completed) * 2 + usize::from(!todo.pinned);
+            self.order_sources[ordinal].push(source);
+        }
+
         self.ids.clear();
         self.sources.clear();
         self.indexes.clear();
-        for (source, todo) in todos.iter().enumerate() {
-            if (show_completed || !todo.status.is_finished())
-                && (normalized.is_empty() || todo.text.to_lowercase().contains(&normalized))
-            {
-                self.indexes.insert(todo.id, self.ids.len());
-                self.ids.push(todo.id);
+        for (ordinal, bucket) in self.order_sources.iter().enumerate() {
+            for &source in bucket {
+                let id = todos[source].id;
+                self.indexes.insert(id, self.ids.len());
+                self.ids.push(id);
                 self.sources.push(source);
             }
+            self.order_ends[ordinal] = self.ids.len();
         }
         self.filter_dirty = false;
+    }
+
+    pub(super) fn reorder_range(&self, index: usize) -> Option<Range<usize>> {
+        let ordinal = self.order_ends.iter().position(|&end| index < end)?;
+        let start = ordinal
+            .checked_sub(1)
+            .map_or(0, |prior| self.order_ends[prior]);
+        Some(start..self.order_ends[ordinal])
+    }
+
+    pub(super) fn section_header(&self, index: usize) -> Option<(TodoSection, usize)> {
+        let incomplete = self.order_ends[1];
+        if index == 0 && incomplete != 0 {
+            Some((TodoSection::Incomplete, incomplete))
+        } else if index == incomplete && incomplete < self.ids.len() {
+            Some((TodoSection::Completed, self.ids.len() - incomplete))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn header_height(&self, index: usize) -> Pixels {
+        if self.section_header(index).is_some() {
+            px(SECTION_HEIGHT)
+        } else {
+            px(0.)
+        }
+    }
+
+    pub(super) fn card_top(&self, index: usize) -> Pixels {
+        self.offsets[index] + self.header_height(index)
     }
 
     pub(super) fn selected_index(&self, id: Option<i64>) -> Option<usize> {
@@ -61,94 +199,117 @@ impl TodoListLayout {
         }
         id.and_then(|id| self.indexes.get(&id).copied())
     }
-
-    pub fn record_height(&mut self, id: i64, height: f32) -> bool {
-        if height <= 0. || self.heights.get(&id).copied() == Some(height) {
-            return false;
-        }
-        self.heights.insert(id, height);
-        self.geometry_dirty = true;
-        true
-    }
-
-    pub fn retain_measurements(&mut self, before: &[Todo], after: &[Todo]) {
-        let previous: HashMap<_, _> = before.iter().map(|todo| (todo.id, todo)).collect();
-        let current: HashMap<_, _> = after.iter().map(|todo| (todo.id, todo)).collect();
-        self.heights.retain(|id, _| {
-            current
-                .get(id)
-                .is_some_and(|todo| previous.get(id) == Some(todo))
-        });
-        self.filter_dirty = true;
-    }
 }
 
 impl ClipboardView {
+    pub(super) fn memo_card_layout(&self) -> MemoCardLayout {
+        let history_density = self.display.value.card_density;
+        let font_size = self.fonts.value.card_font_size;
+        let line_height = f32::from(font_size) * visual::COPY_LINE_HEIGHT;
+        let history_card = visual::row_height_for_body(history_density, line_height)
+            - 2. * visual::card_spacing(history_density);
+        MemoCardLayout {
+            density: self.todo_preference.value.density(history_density),
+            font_size,
+            max_card_height: history_card * 4.,
+        }
+    }
+
     /// Sole owner of filtered indexes and the geometry used by render and dragging.
     pub(super) fn sync_todo_layout(&mut self, window: &Window, cx: &App) {
         let mut layout = self.todo_layout.borrow_mut();
         let query = self.search.read(cx).value();
         let query = query.trim();
         let preference = self.todo_preference.value;
-        let density = preference.density(self.display.value.card_density);
-        let style_changed = layout.key.as_ref().is_none_or(|key| {
-            key.width != window.viewport_size().width
-                || key.rem != window.rem_size()
-                || key.density != density
-                || key.max_lines != self.display.value.card_max_lines
-                || key.show_created != preference.show_created
-                || key.show_edited != preference.show_edited
-                || key.fonts != self.fonts.value
-        });
+        let rem = window.rem_size();
+        let card = self.memo_card_layout();
+        let fonts = &self.fonts.value;
+        let family = if fonts.card_font.is_empty() {
+            &fonts.ui_font
+        } else {
+            &fonts.card_font
+        };
+        let style_changed = layout
+            .key
+            .as_ref()
+            .is_none_or(|key| key.rem != rem || key.card != card || &key.font_family != family);
         let projection_changed =
             layout.query != query || layout.show_completed != preference.show_completed;
+        let expansion = self.memo_preview.map(|id| {
+            let cap = card.max_row_height();
+            let height = (window.viewport_size().height * 0.65)
+                .min(cap * 2.)
+                .max(cap);
+            (id, height)
+        });
+        let expansion_changed = layout.expansion != expansion;
         let filter_changed = layout.filter_dirty || projection_changed;
-        if !filter_changed && !style_changed && !layout.geometry_dirty {
+        if !filter_changed && !expansion_changed && !style_changed && !layout.heights_dirty {
             return;
         }
+        let keep_anchor = !filter_changed || (!projection_changed && self.memo_preview.is_some());
+        let scroll_anchor = (keep_anchor && !layout.offsets.is_empty()).then(|| {
+            let (index, partial) = todo_scroll_anchor(&layout.offsets, self.todo_scroll.offset().y);
+            (layout.ids.get(index).copied(), index, partial)
+        });
         if style_changed {
-            layout.heights.clear();
+            layout.row_heights.clear();
             layout.key = Some(LayoutKey {
-                width: window.viewport_size().width,
-                rem: window.rem_size(),
-                density,
-                max_lines: self.display.value.card_max_lines,
-                show_created: preference.show_created,
-                show_edited: preference.show_edited,
-                fonts: self.fonts.value.clone(),
+                rem,
+                font_family: family.clone(),
+                card,
             });
         }
         if filter_changed {
             layout.sync_filter(&self.todos, query, preference.show_completed);
+            if self
+                .memo_preview
+                .is_some_and(|id| !layout.indexes.contains_key(&id))
+            {
+                self.memo_preview = None;
+            }
             if layout.selected_index(self.selected_todo).is_none() {
                 self.selected_todo = None;
             }
         }
-        let scroll_anchor = (!filter_changed && !layout.offsets.is_empty())
-            .then(|| todo_scroll_anchor(&layout.offsets, self.todo_scroll.offset().y));
-        let fallback = super::todo_motion::todo_row_fallback(self);
+        layout.expansion = expansion.filter(|(id, _)| self.memo_preview == Some(*id));
         let mut sizes = Vec::with_capacity(layout.ids.len() + 1);
-        let mut offsets = Vec::with_capacity(layout.ids.len() + 1);
+        let mut offsets = std::mem::take(&mut layout.offsets);
+        offsets.clear();
+        let mut drag_offsets = std::mem::take(&mut layout.drag_offsets);
+        drag_offsets.clear();
         let mut top = px(0.);
+        let mut drag_top = px(0.);
         offsets.push(top);
-        for id in &layout.ids {
-            let height = px(layout.heights.get(id).copied().unwrap_or(fallback));
-            sizes.push(size(window.viewport_size().width, height));
+        drag_offsets.push(drag_top);
+        for (index, &id) in layout.ids.iter().enumerate() {
+            let card_height = layout.row_height(id, card);
+            let height = card_height + layout.header_height(index);
+            // The vertical list uses only height. On resize, keep the last
+            // heights until the visible cards report their reflowed sizes.
+            sizes.push(size(px(0.), height));
             top += height;
+            drag_top += card_height;
             offsets.push(top);
+            drag_offsets.push(drag_top);
         }
         // A non-card footer preserves clearance without extending a draggable row.
         sizes.push(size(
-            window.viewport_size().width,
+            px(0.),
             px(visual::CONTROL_HEIGHT_LARGE + visual::SPACE_6),
         ));
         layout.sizes = Rc::new(sizes);
+        layout.heights_dirty = false;
         layout.offsets = offsets;
-        if let Some((index, partial)) = scroll_anchor {
-            let top = layout.offsets[index.min(layout.ids.len())];
+        layout.drag_offsets = drag_offsets;
+        if let Some((id, index, partial)) = scroll_anchor {
+            let index = id
+                .and_then(|id| layout.indexes.get(&id).copied())
+                .unwrap_or_else(|| index.min(layout.ids.len()));
+            let top = layout.offsets[index];
+            let partial = partial.min(layout.sizes[index].height);
             self.todo_scroll.set_offset(point(px(0.), -(top + partial)));
         }
-        layout.geometry_dirty = false;
         drop(layout);
         if filter_changed || style_changed {
             self.drag_motion = DragMotionState::default();
@@ -170,8 +331,8 @@ fn todo_scroll_anchor(offsets: &[Pixels], scroll_y: Pixels) -> (usize, Pixels) {
 
 #[cfg(test)]
 mod tests {
-    use super::{MemoKind, Todo, TodoListLayout, TodoStatus, px, todo_scroll_anchor};
-    use std::collections::HashMap;
+    use super::{Todo, TodoListLayout, TodoSection, TodoStatus, px, todo_scroll_anchor};
+
     #[test]
     fn scroll_anchor_preserves_partial_rows_and_footer_clearance() {
         let offsets = [px(0.), px(64.), px(172.)];
@@ -180,32 +341,14 @@ mod tests {
     }
 
     #[test]
-    fn same_count_replacement_drops_removed_and_edited_measurements() {
-        let todo = |id, text: &str| Todo {
-            id,
-            text: text.into(),
-            status: TodoStatus::Pending,
-            kind: MemoKind::Todo,
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
-        let mut layout = TodoListLayout::default();
-        layout.heights.extend([(1, 40.), (2, 60.), (3, 80.)]);
-        layout.retain_measurements(
-            &[todo(1, "same"), todo(2, "old"), todo(3, "removed")],
-            &[todo(1, "same"), todo(2, "edited"), todo(4, "new")],
-        );
-        assert_eq!(layout.heights, HashMap::from([(1, 40.)]));
-        assert!(layout.filter_dirty);
-    }
-
-    #[test]
-    fn memo_selection_only_survives_when_the_same_record_is_visible() {
+    fn todo_selection_only_survives_when_the_same_record_is_visible() {
         let todo = |id, text: &str, status| Todo {
             id,
+            title: String::new(),
             text: text.into(),
             status,
-            kind: MemoKind::Todo,
+            pinned: false,
+            reminder_at: None,
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -214,13 +357,18 @@ mod tests {
             todo(1, "Alpha", TodoStatus::Pending),
             todo(2, "alpha also", TodoStatus::Done),
         ];
+        rows[0].title = "Alpha plan".into();
         layout.sync_filter(&rows, "ALPHA", true);
         assert_eq!(layout.selected_index(Some(1)), Some(0));
         assert_eq!(layout.selected_index(Some(2)), Some(1));
 
-        // Saving text out of the search while another memo still matches
-        // must not leave the old ID actionable or transfer its selection.
+        // The title keeps the row visible even after its body stops matching.
         rows[0].text = "no longer matches".into();
+        layout.invalidate_filter();
+        layout.sync_filter(&rows, "ALPHA", true);
+        assert_eq!(layout.selected_index(Some(1)), Some(0));
+
+        rows[0].title.clear();
         layout.invalidate_filter();
         assert_eq!(layout.selected_index(Some(1)), None);
         layout.sync_filter(&rows, "ALPHA", true);
@@ -232,5 +380,45 @@ mod tests {
         assert_eq!(layout.selected_index(Some(2)), None);
         layout.sync_filter(&rows[..1], "", true);
         assert_eq!(layout.selected_index(Some(2)), None);
+    }
+
+    #[test]
+    fn todo_sections_follow_completion_and_keep_pinned_sort_ranges() {
+        let task = |id, status, pinned, reminder_at| Todo {
+            id,
+            title: String::new(),
+            text: "match".into(),
+            status,
+            pinned,
+            created_at: String::new(),
+            updated_at: String::new(),
+            reminder_at,
+        };
+        let rows = [
+            task(1, TodoStatus::Pending, false, Some(2_000_000_000)),
+            task(2, TodoStatus::Done, false, None),
+            task(3, TodoStatus::Pending, true, None),
+            task(4, TodoStatus::Done, true, None),
+            task(5, TodoStatus::Pending, false, Some(1_800_000_000)),
+        ];
+        let mut layout = TodoListLayout::default();
+        layout.sync_filter(&rows, "match", true);
+        assert_eq!(layout.ids, [3, 1, 5, 4, 2]);
+        assert_eq!(layout.section_header(0), Some((TodoSection::Incomplete, 3)));
+        assert_eq!(layout.section_header(1), None);
+        assert_eq!(layout.section_header(3), Some((TodoSection::Completed, 2)));
+        assert_eq!(layout.section_header(4), None);
+        assert_eq!(layout.reorder_range(0), Some(0..1));
+        assert_eq!(layout.reorder_range(2), Some(1..3));
+        assert_eq!(layout.reorder_range(3), Some(3..4));
+        assert_eq!(layout.reorder_range(4), Some(4..5));
+
+        layout.sync_filter(&rows, "match", false);
+        assert_eq!(layout.ids, [3, 1, 5]);
+        assert_eq!(layout.section_header(3), None);
+
+        layout.sync_filter(&rows[1..2], "", true);
+        assert_eq!(layout.section_header(0), Some((TodoSection::Completed, 1)));
+        assert_eq!(layout.reorder_range(0), Some(0..1));
     }
 }

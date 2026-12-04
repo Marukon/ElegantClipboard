@@ -9,7 +9,7 @@ pub(super) fn history_menu_item(
     id: i64,
     action: HistoryMenuAction,
 ) -> PopupMenuItem {
-    menu_window::note_menu_row(menu_window::RowKind::Item);
+    menu_rows::note_menu_row(menu_rows::RowKind::Item);
     let label = label.into();
     let icon = match &action {
         HistoryMenuAction::Paste => IconName::Replace,
@@ -22,7 +22,7 @@ pub(super) fn history_menu_item(
         HistoryMenuAction::CopyAsFile | HistoryMenuAction::SaveAs(_) => IconName::File,
         HistoryMenuAction::Reveal => IconName::ExternalLink,
         HistoryMenuAction::ToggleFavorite => IconName::Heart,
-        HistoryMenuAction::TogglePin => IconName::Pin,
+        HistoryMenuAction::TogglePin { .. } => IconName::Pin,
         HistoryMenuAction::MoveToGroup => IconName::Folder,
         HistoryMenuAction::Select => IconName::Check,
         HistoryMenuAction::Locate => IconName::ClipboardList,
@@ -31,13 +31,13 @@ pub(super) fn history_menu_item(
     PopupMenuItem::new(label)
         .icon(Icon::new(icon).size(px(visual::ICON_SIZE)))
         .disabled(disabled)
-        .on_click(move |_, window, cx| {
-            run_history_menu_action(&view, id, &action, window, cx);
+        .on_click(move |_, _, cx| {
+            run_history_menu_action(&view, id, &action, cx);
         })
 }
 
 fn separated(menu: PopupMenu) -> PopupMenu {
-    menu_window::note_menu_row(menu_window::RowKind::Separator);
+    menu_rows::note_menu_row(menu_rows::RowKind::Separator);
     menu.separator()
 }
 
@@ -45,7 +45,6 @@ fn run_history_menu_action(
     view: &Entity<ClipboardView>,
     id: i64,
     action: &HistoryMenuAction,
-    menu_window: &mut Window,
     cx: &mut App,
 ) {
     let main = view.read(cx).main_window;
@@ -54,7 +53,6 @@ fn run_history_menu_action(
             this.perform_history_menu_action(id, action, main_window, cx);
         });
     });
-    menu_window.remove_window();
 }
 
 /// 「粘贴为/复制为」子菜单的公共构造：逐项列出 (标签, 动作)，
@@ -84,8 +82,8 @@ fn transform_submenu(
             .disabled(paste_pending)
             .on_click({
                 let entity = entity.clone();
-                move |_, window, cx| {
-                    run_history_menu_action(&entity, id, &action, window, cx);
+                move |_, _, cx| {
+                    run_history_menu_action(&entity, id, &action, cx);
                 }
             }),
         );
@@ -106,13 +104,26 @@ fn action_submenu<const N: usize>(
     entity: Entity<ClipboardView>,
     items: [(&'static str, HistoryMenuAction); N],
 ) -> PopupMenu {
-    menu_window::note_menu_row(menu_window::RowKind::Submenu);
-    menu.item(PopupMenuItem::submenu(
-        title,
-        PopupMenu::build(window, cx, move |menu, _, _| {
-            transform_submenu(menu, language, can_paste, paste_pending, id, &entity, items)
-        }),
-    ))
+    // gpui-component always draws a real Submenu inline. Keep only the visible
+    // entity here; the parent row below is visual and the window layer hosts this menu.
+    let visible = PopupMenu::build(window, cx, move |menu, _, _| {
+        transform_submenu(menu, language, can_paste, paste_pending, id, &entity, items)
+    });
+    menu_rows::note_submenu_row(visible);
+    menu.item(PopupMenuItem::element(move |_, cx| {
+        div()
+            .id(title)
+            .flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .child(title)
+            .child(
+                Icon::new(IconName::ChevronRight)
+                    .xsmall()
+                    .text_color(cx.theme().muted_foreground),
+            )
+    }))
 }
 
 impl ClipboardView {
@@ -125,7 +136,12 @@ impl ClipboardView {
     ) {
         if self.history.loading
             || self.batch_pending
-            || !self.history.items.iter().any(|item| item.id == id)
+            || !self
+                .history
+                .items
+                .iter()
+                .flatten()
+                .any(|item| item.id == id)
         {
             return;
         }
@@ -170,8 +186,8 @@ impl ClipboardView {
                     self.start_favorite_flash(id, cx);
                 }
             }
-            HistoryMenuAction::TogglePin => {
-                self.send(Command::TogglePin(id), cx);
+            HistoryMenuAction::TogglePin { favorite_only } => {
+                self.toggle_history_pin(id, *favorite_only, cx);
             }
             HistoryMenuAction::MoveToGroup => {
                 if !self.group_move_pending {
@@ -187,7 +203,12 @@ impl ClipboardView {
         cx.notify();
     }
     fn save_as_suggested_for(&self, id: i64) -> Option<String> {
-        let item = self.history.items.iter().find(|item| item.id == id)?;
+        let item = self
+            .history
+            .items
+            .iter()
+            .flatten()
+            .find(|item| item.id == id)?;
         if item.content_type == "image" {
             item.image_path.as_deref().and_then(save_as_suggested_name)
         } else if item.content_type == "files" {
@@ -213,7 +234,8 @@ impl ClipboardView {
         let is_rich_item = kind.is_some_and(|kind| kind.is_rich());
         let is_text_item = matches!(item.content_type.as_str(), "text" | "url");
         let favorite = item.is_favorite;
-        let pinned = item.is_pinned;
+        let favorite_only = self.history.favorite_only();
+        let pinned = item.pinned_in(favorite_only);
         let entity = cx.entity();
         let text_like = kind.is_some_and(|kind| kind.is_text_like());
         let language = self.language;
@@ -425,7 +447,7 @@ impl ClipboardView {
                                     false,
                                     entity.clone(),
                                     id,
-                                    HistoryMenuAction::TogglePin,
+                                    HistoryMenuAction::TogglePin { favorite_only },
                                 )
                                 .checked(pinned),
                             )

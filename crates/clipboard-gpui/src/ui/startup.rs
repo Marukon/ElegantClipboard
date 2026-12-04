@@ -2,7 +2,22 @@ use super::*;
 use clipboard_core::preferences::{MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
 use clipboard_platform::InstanceBusy;
 
-gpui_kit::assets::icon_assets!(ActionIcons, [Trash, ArrowUpToLine, Pin, PinOff]);
+gpui_kit::assets::icon_assets!(
+    ActionIcons,
+    [
+        Trash,
+        ArrowUpToLine,
+        Pin,
+        PinOff,
+        AlarmClock,
+        Bold,
+        Italic,
+        Strikethrough,
+        Code,
+        Save,
+        ListTodo
+    ]
+);
 gpui_kit::assets::icon_assets!(
     EmptyStateIcons,
     [Clipboard, ClipboardList, SearchX, Type, Image, Link]
@@ -11,11 +26,17 @@ gpui_kit::assets::icon_assets!(
 struct AppAssets;
 
 const APP_ICON: &[u8] = include_bytes!("../../../../assets/elegant-clipboard.png");
+pub(super) const PIN_BOOKMARK_ASSET: &str = "pin-bookmark.svg";
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
         if path == "app-icon.png" {
             return Ok(Some(std::borrow::Cow::Borrowed(APP_ICON)));
+        }
+        if path == PIN_BOOKMARK_ASSET {
+            return Ok(Some(std::borrow::Cow::Borrowed(include_bytes!(
+                "../../../../assets/pin-bookmark.svg"
+            ))));
         }
         if let Some(icon) = ActionIcons.load(path)? {
             return Ok(Some(icon));
@@ -30,8 +51,15 @@ impl AssetSource for AppAssets {
         let mut paths = gpui_kit::assets::Assets.list(path)?;
         paths.extend(ActionIcons.list(path)?);
         paths.extend(EmptyStateIcons.list(path)?);
+        if PIN_BOOKMARK_ASSET.starts_with(path) {
+            paths.push(PIN_BOOKMARK_ASSET.into());
+        }
         Ok(paths)
     }
+}
+
+pub(super) fn apply_component_locale(language: LanguagePreference) {
+    gpui_kit::component::set_locale(tr(language, "zh-CN", "en"));
 }
 
 pub fn run(
@@ -100,6 +128,8 @@ pub fn run(
         .with_assets(AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            markdown_editor::init(cx);
+            apply_component_locale(service.initial_preferences.language);
             crate::design_system::apply(cx);
             for monitor in cx.displays() {
                 tracing::info!(
@@ -152,6 +182,12 @@ pub fn run(
                 KeyBinding::new("delete", RemoveSelectedTodo, Some("TodoList")),
                 KeyBinding::new("backspace", RemoveSelectedTodo, Some("TodoList")),
             ]);
+            #[cfg(any(windows, target_os = "linux"))]
+            cx.bind_keys([KeyBinding::new(
+                "ctrl-shift-f",
+                ActivateSearchInput,
+                Some("ClipboardApp"),
+            )]);
             #[cfg(target_os = "macos")]
             cx.bind_keys([
                 KeyBinding::new("cmd-left", PreviousGroup, Some("HistoryList")),

@@ -58,8 +58,21 @@ impl ClipboardView {
             Event::Snapshot {
                 items,
                 total,
+                offset,
+                structural,
+                all_page,
                 generation,
-            } => self.apply_snapshot(items, total, generation, cx),
+            } => self.apply_snapshot(
+                history_events::HistorySnapshot {
+                    items,
+                    total,
+                    offset: usize::try_from(offset).unwrap_or(0),
+                    structural,
+                    generation,
+                    all_page,
+                },
+                cx,
+            ),
             Event::Preview {
                 id,
                 generation,
@@ -158,6 +171,19 @@ impl ClipboardView {
                     |this| &mut this.search_auto_clear,
                     ("保存搜索清空失败", "Failed to save search clearing"),
                 );
+                true
+            }
+            Event::PanelKeyboardCaptureSaved(result) => {
+                self.acknowledge_save(
+                    result,
+                    |this| &mut this.panel_keyboard_capture,
+                    (
+                        "保存键盘接管设置失败",
+                        "Failed to save keyboard capture setting",
+                    ),
+                );
+                #[cfg(any(windows, target_os = "linux"))]
+                self.sync_panel_keyboard_scope(window, cx);
                 true
             }
             Event::PasteCloseWindowSaved(result) => {
@@ -266,6 +292,18 @@ impl ClipboardView {
             Event::CaptureFormatsSaved(result) => self.apply_capture_formats_saved(result),
             Event::AppFilterSaved(result) => self.apply_app_filter_saved(result),
             Event::Todos(todos) => self.apply_todos(todos, window, cx),
+            Event::TodoDeskNotes { notes, placed } => self.apply_todo_desk_notes(notes, placed, cx),
+            Event::TodoSaved(id) => self.apply_todo_saved(id, cx),
+            Event::TodoDayChanged => {
+                if self.todos_open {
+                    self.sync_todo_layout(window, cx);
+                }
+                self.todos_open
+            }
+            Event::TodoReminders(reminders) => {
+                super::todo_notice::show_due_reminders(reminders, self.language, cx);
+                false
+            }
             Event::RunningApps(apps) => {
                 self.running_apps_pending = false;
                 self.running_apps = apps;
@@ -429,7 +467,6 @@ impl ClipboardView {
             }
             FailureKind::Todo => {
                 self.todos_pending = false;
-                self.todo_notice = None;
                 if std::mem::take(&mut self.todo_reorder_pending) {
                     self.drag_motion = DragMotionState::default();
                     self.todo_drop_target = None;
@@ -457,7 +494,7 @@ impl ClipboardView {
                 self.editor_error = Some(message.clone());
                 window.refresh();
             }
-            FailureKind::Other | FailureKind::SaveAs(_) => {}
+            FailureKind::TodoDeskNote | FailureKind::Other | FailureKind::SaveAs(_) => {}
         }
         if orphaned_editor_failed {
             self.abandon_orphaned_editor(window, cx);

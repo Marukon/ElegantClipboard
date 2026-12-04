@@ -19,6 +19,21 @@ impl ClipboardView {
                         return;
                     }
                 };
+            if let Some(interceptor) = &self.key_interceptor {
+                let origin = if self.onboarding_visible() {
+                    None
+                } else {
+                    self.paste_state
+                        .target()
+                        .or_else(crate::native::foreground_target)
+                };
+                interceptor.begin_session(
+                    origin,
+                    self.panel_keyboard_capture.value,
+                    self.hotkey.as_ref(),
+                    self.paste_hotkeys.as_ref(),
+                );
+            }
             let main = window.window_handle();
             self.window_show_task = Some(cx.spawn(async move |view, cx| {
                 // Resize, move, show and activate outside GPUI borrows: all can
@@ -56,6 +71,14 @@ impl ClipboardView {
 
         #[cfg(not(windows))]
         {
+            #[cfg(target_os = "linux")]
+            if !self.panel_keyboard_capture.value
+                && let Some(hook) = &self.key_interceptor
+            {
+                hook.set_keyboard_scope(
+                    clipboard_platform::key_intercept::PanelKeyboardScope::Navigation,
+                );
+            }
             // Preserve native restore handling on Unix; Windows updates the hidden
             // window's restore placement before restoring it instead.
             if native_window::is_window_minimized(window) {
@@ -102,16 +125,7 @@ impl ClipboardView {
         native_window::set_window_visible(window, true);
         #[cfg(target_os = "linux")]
         native_window::show_without_activation(window);
-        if let Some(editor) = self.editor_window {
-            native_window::release_above(window);
-            let _ = editor.update(cx, |_, editor_window, _| {
-                native_window::raise_front(editor_window);
-            });
-        }
-        #[cfg(target_os = "macos")]
-        if self.editor_window.is_none() {
-            native_window::raise_above(window);
-        }
+        self.stack_shown_panel(window, cx);
         log_window_geometry(window, cx, "main_shown");
         if self.onboarding_visible() {
             window.focus(&self.list_focus, cx);
@@ -129,7 +143,7 @@ impl ClipboardView {
                 self.arm_history_query(reload, false, cx);
             }
             if self.editor.id.is_none() && self.editor_window.is_none() {
-                if self.search_auto_focus.value {
+                if !cfg!(windows) && self.search_auto_focus.value {
                     self.search.update(cx, |input, cx| input.focus(window, cx));
                 } else {
                     window.focus(&self.list_focus, cx);
@@ -137,5 +151,29 @@ impl ClipboardView {
             }
         }
         cx.notify();
+    }
+
+    fn stack_shown_panel(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(editor) = self.editor_window
+            && editor
+                .update(cx, |_, editor, _| {
+                    if !native_window::is_window_shown(editor)
+                        || native_window::is_window_minimized(editor)
+                    {
+                        return false;
+                    }
+                    self.lower_main_for_editor(window);
+                    native_window::raise_front(editor);
+                    true
+                })
+                .unwrap_or(false)
+        {
+            return;
+        }
+        // This show now owns the panel level; a minimized editor's later release
+        // must not replay an old level over a subsequent user activation.
+        self.editor_main_level = None;
+        #[cfg(target_os = "macos")]
+        native_window::raise_above(window);
     }
 }

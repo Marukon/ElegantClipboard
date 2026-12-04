@@ -2,8 +2,8 @@ use crate::source_app;
 use crate::update::ReleaseInfo;
 use anyhow::Result;
 use clipboard_core::{
-    ContentCategory, DeletionOutcome, MemoKind, NativeFormatCapture, PreviewContent, TextTransform,
-    Todo, TodoStatus,
+    ContentCategory, DeletionOutcome, NativeFormatCapture, PreviewContent, TextTransform, Todo,
+    TodoDeskNote, TodoReminder, TodoStatus,
     backup::BackupReport,
     database::{ClipboardItem, Group},
     preferences::{
@@ -100,6 +100,7 @@ pub enum Command {
         category: ContentCategory,
         group_id: Option<i64>,
         limit: i64,
+        offset: i64,
         generation: u64,
     },
     PrepareExternalDrag {
@@ -184,7 +185,10 @@ pub enum Command {
         generation: u64,
     },
     ClearAllHistory,
-    TogglePin(i64),
+    TogglePin {
+        id: i64,
+        favorite_only: bool,
+    },
     ToggleFavorite(i64),
     SetFavorite {
         id: i64,
@@ -198,6 +202,7 @@ pub enum Command {
     SetFonts(FontPreference),
     SetLanguage(LanguagePreference),
     SetHotkey(HotkeyPreference),
+    SetPanelKeyboardCapture(bool),
     SetWindowSize(WindowSizePreference),
     SetPersistWindowSize(bool),
     SetAutoResetState(bool),
@@ -231,23 +236,42 @@ pub enum Command {
     ListRunningApps,
     ListTodos,
     AddTodo {
+        title: String,
         text: String,
-        kind: MemoKind,
+        reminder_at: Option<i64>,
     },
     SetTodoStatus {
         id: i64,
         status: TodoStatus,
     },
+    SetTodoPinned {
+        id: i64,
+        pinned: bool,
+    },
     DeleteTodo(i64),
     UpdateTodo {
         id: i64,
+        title: String,
         text: String,
+        reminder_at: Option<i64>,
     },
     ReorderTodo {
         from: i64,
         to: i64,
         after: bool,
     },
+    ListTodoDeskNotes,
+    PlaceTodoDeskNote {
+        id: i64,
+        x: i32,
+        y: i32,
+    },
+    MoveTodoDeskNote {
+        id: i64,
+        x: i32,
+        y: i32,
+    },
+    RemoveTodoDeskNote(i64),
     CompleteOnboarding,
     CompleteLegacyMigration,
     BumpToTop(i64),
@@ -349,6 +373,7 @@ pub enum FailureKind {
     BatchDelete,
     EditText { id: i64, generation: u64 },
     Todo,
+    TodoDeskNote,
     SaveAs(i64),
     DataSize,
     DatabaseMaintenance,
@@ -397,9 +422,14 @@ impl Command {
             Self::ListTodos
             | Self::AddTodo { .. }
             | Self::SetTodoStatus { .. }
+            | Self::SetTodoPinned { .. }
             | Self::DeleteTodo(_)
             | Self::UpdateTodo { .. }
             | Self::ReorderTodo { .. } => Some(FailureKind::Todo),
+            Self::ListTodoDeskNotes
+            | Self::PlaceTodoDeskNote { .. }
+            | Self::MoveTodoDeskNote { .. }
+            | Self::RemoveTodoDeskNote(_) => Some(FailureKind::TodoDeskNote),
             Self::Pause(_) => Some(FailureKind::Pause),
             Self::QueryDataSize => Some(FailureKind::DataSize),
             Self::QueryDailyCounts(_) => Some(FailureKind::Other),
@@ -436,6 +466,9 @@ pub enum Event {
     Snapshot {
         items: Vec<ClipboardItem>,
         total: i64,
+        offset: i64,
+        structural: bool,
+        all_page: Option<(Vec<ClipboardItem>, i64)>,
         generation: u64,
     },
     Status(String),
@@ -494,6 +527,7 @@ pub enum Event {
     UpdateInstallStarted(Result<(), String>),
     LanguageSaved(Result<LanguagePreference, String>),
     HotkeySaved(Result<HotkeyPreference, String>),
+    PanelKeyboardCaptureSaved(Result<bool, String>),
     WindowSizeSaved(Result<WindowSizePreference, String>),
     PersistWindowSizeSaved(Result<bool, String>),
     AutoResetStateSaved(Result<bool, String>),
@@ -528,6 +562,15 @@ pub enum Event {
     ClipboardRestored(Result<bool, String>),
     RunningApps(Vec<source_app::RunningApp>),
     Todos(Vec<Todo>),
+    /// 按待办 ID 排序的便签位置。`placed` 标记刚保存的显式摆放。
+    TodoDeskNotes {
+        notes: Vec<TodoDeskNote>,
+        placed: Option<i64>,
+    },
+    /// 已写入的待办 ID；列表刷新另发 `Todos`。
+    TodoSaved(i64),
+    TodoDayChanged,
+    TodoReminders(Vec<TodoReminder>),
     OnboardingCompleted(Result<(), String>),
     LegacyMigrationCompleted(Result<LegacyMigrationReport, String>),
     AutostartSaved(Result<bool, String>),

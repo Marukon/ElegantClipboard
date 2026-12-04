@@ -13,41 +13,69 @@ impl SettingsWindowView {
         let language = state.language;
         let pending = state.shortcut_change_pending()
             || crate::capabilities::global_shortcut_unavailable_reason(language).is_some();
-        let disabled = state.hotkey_choice == HotkeyPreference::Disabled;
-        let label = hotkey_label(language, &state.hotkey_choice).to_owned();
+        let active_hotkey = state.active_hotkey_choice();
+        let disabled = *active_hotkey == HotkeyPreference::Disabled;
+        let locked = state.replaces_win_v();
+        let label = hotkey_label(language, active_hotkey).to_owned();
         let shortcut = if disabled {
             String::new()
         } else {
             label.clone()
         };
         let owner = self.owner.clone();
-        settings_stack()
-            .child(
-                settings_shortcut_row()
-                    .child(shortcut_binding_display(shortcut.as_str(), label))
-                    .child(
-                        Button::new("main-shortcut-edit")
-                            .outline()
-                            .small()
-                            .label(tr(language, "修改", "Edit"))
-                            .disabled(pending)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.begin_shortcut_edit(ShortcutTarget::Main, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("main-shortcut-disable")
-                            .ghost()
-                            .small()
-                            .label(tr(language, "关闭", "Disable"))
-                            .disabled(pending || disabled)
-                            .on_click(move |_, _, cx| {
-                                let _ = owner.update(cx, |owner, cx| {
-                                    owner.select_hotkey(HotkeyPreference::Disabled, cx);
-                                });
-                            }),
-                    ),
-            )
+        let panel = settings_stack().child(
+            settings_shortcut_row()
+                .child(shortcut_binding_display(shortcut.as_str(), label))
+                .child(
+                    Button::new("main-shortcut-edit")
+                        .outline()
+                        .small()
+                        .label(tr(language, "修改", "Edit"))
+                        .disabled(pending || locked)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.begin_shortcut_edit(ShortcutTarget::Main, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("main-shortcut-disable")
+                        .ghost()
+                        .small()
+                        .label(tr(language, "关闭", "Disable"))
+                        .disabled(pending || disabled || locked)
+                        .on_click(move |_, _, cx| {
+                            let _ = owner.update(cx, |owner, cx| {
+                                owner.select_hotkey(HotkeyPreference::Disabled, cx);
+                            });
+                        }),
+                ),
+        );
+        #[cfg(windows)]
+        let panel = panel.child(self.win_v_setting(state, pending, cx));
+        #[cfg(any(windows, target_os = "linux"))]
+        let panel = panel.when(cfg!(windows) || state.key_interceptor.is_some(), |panel| panel.child({
+            let owner = self.owner.clone();
+            settings_toggle(cx, Switch::new("panel-keyboard-capture"))
+                .label(tr(language, "唤出时接管键盘", "Capture keyboard when shown"))
+                .tooltip(tr(
+                    language,
+                    "默认开启：直接打字即可搜索。关闭后，方向键、翻页键和 Esc 仍操作面板，未进入搜索框时文字留给原应用。两种模式都不主动抢焦点。",
+                    "On by default: type to search immediately. When off, arrows, Page Up/Down, and Esc still control the panel; typing stays in the original app until you focus search. Neither mode takes focus.",
+                ))
+                .checked(state.panel_keyboard_capture.value)
+                .disabled(state.panel_keyboard_capture.pending)
+                .on_change(move |enabled, _, cx| {
+                    let _ = owner.update(cx, |view, cx| {
+                        view.save_pending(
+                            |view| &mut view.panel_keyboard_capture,
+                            true,
+                            *enabled,
+                            Command::SetPanelKeyboardCapture,
+                            cx,
+                        );
+                    });
+                })
+        }));
+        panel
             .when_some(
                 crate::capabilities::global_shortcut_unavailable_reason(language),
                 |panel, reason| {
@@ -55,7 +83,7 @@ impl SettingsWindowView {
                 },
             )
             .when(
-                self.shortcut_editing == Some(ShortcutTarget::Main),
+                !locked && self.shortcut_editing == Some(ShortcutTarget::Main),
                 |panel| panel.child(self.shortcut_editor(language, pending, cx)),
             )
             .into_any_element()
@@ -76,7 +104,7 @@ impl SettingsWindowView {
             fn(&mut ClipboardView),
             Option<(&'static str, &'static str)>,
         );
-        let behavior_toggles: [BehaviorToggle; 6] = [
+        let behavior_toggles: &[BehaviorToggle] = &[
             (
                 "persist-window-size",
                 "记住窗口大小",
@@ -101,6 +129,7 @@ impl SettingsWindowView {
                     "Hiding the window also clears the search, category filter and scroll position; it already covers the \"Clear search when shown\" case.",
                 )),
             ),
+            #[cfg(not(windows))]
             (
                 "search-auto-focus",
                 "唤出时聚焦搜索",

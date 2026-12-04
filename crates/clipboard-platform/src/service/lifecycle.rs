@@ -55,7 +55,7 @@ impl Service {
         let db = Database::new(data_dir.join("clipboard.db"))?;
         let history = History::new(&db);
         let migration = history.legacy_migration_status(&data_dir)?;
-        let (initial_legacy_migration, initial_data_warning) = if migration.pending {
+        let (initial_legacy_migration, mut initial_data_warning) = if migration.pending {
             (
                 Some(LegacyMigrationStatus {
                     pending: true,
@@ -73,6 +73,14 @@ impl Service {
                 .map(|error| format!("清理旧文件副本未完成，将在下次启动重试：{error:#}"));
             (None, warning)
         };
+        // The instance lock is held and no editor can have an unsaved draft yet.
+        if let Err(error) = history.sweep_todo_assets_on_startup(&data_dir) {
+            let warning = format!("清理待办附件未完成，将在下次启动重试：{error:#}");
+            initial_data_warning = Some(match initial_data_warning {
+                Some(previous) => format!("{previous}\n{warning}"),
+                None => warning,
+            });
+        }
         let preferences = Preferences::new(&db);
         let mut initial_preferences = preferences.snapshot()?;
         if !initial_preferences.onboarding_completed
@@ -136,7 +144,8 @@ impl Service {
                     favorite_only: false,
                     category: ContentCategory::All,
                     group_id: None,
-                    limit: 0,
+                    limit: clipboard_core::HISTORY_PAGE_ROWS as i64,
+                    offset: 0,
                     generation: 0,
                     snapshot_pending: false,
                     events: worker_events,
@@ -149,11 +158,15 @@ impl Service {
                     worker_feedback.error(format!("清理临时文件失败：{error}"));
                 }
                 let mut retention_checked = std::time::Instant::now();
+                let mut todo_clock = super::todo_clock::TodoClock::new();
                 if let Err(error) = worker.send_groups().and_then(|_| worker.snapshot()) {
                     let _ = worker.events.send_blocking(Event::Error(error.to_string()));
                 }
                 loop {
                     if !stop.load(Ordering::Acquire) {
+                        if let Err(error) = todo_clock.tick(&worker) {
+                            worker_feedback.error(format!("检查待办提醒失败：{error}"));
+                        }
                         if retention_checked.elapsed() >= Duration::from_secs(300) {
                             retention_checked = std::time::Instant::now();
                             if let Err(error) = worker.maintain_retention() {
@@ -221,6 +234,16 @@ impl Service {
                                     }
                                 }
                                 continue;
+                            }
+                            if matches!(
+                                &command,
+                                Command::AddTodo { .. }
+                                    | Command::UpdateTodo { .. }
+                                    | Command::SetTodoStatus { .. }
+                                    | Command::DeleteTodo(_)
+                                    | Command::SetTodoPreference(_)
+                            ) {
+                                todo_clock.invalidate();
                             }
                             let failure_kind = command.failure_kind();
                             if let Err(error) = worker.handle(command) {

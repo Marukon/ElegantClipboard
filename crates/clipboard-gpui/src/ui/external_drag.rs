@@ -140,20 +140,7 @@ impl ClipboardView {
             .is_some_and(|session| session.native_active)
     }
 
-    pub(super) fn prepare_memo_drag(&mut self, id: i64, text: &str, cx: &mut Context<Self>) -> u64 {
-        self.drag_token = self.drag_token.wrapping_add(1);
-        let token = self.drag_token;
-        let result = native::prepare_plain_text(text).map_err(|error| error.to_string());
-        self.drag_preparation = Some(DragPreparation {
-            id,
-            token,
-            result: Some(result),
-        });
-        cx.notify();
-        token
-    }
-
-    pub(super) fn prepare_card_drag(&mut self, id: i64, cx: &mut Context<Self>) -> u64 {
+    fn reset_drag_preparation(&mut self, id: i64) -> u64 {
         self.drag_token = self.drag_token.wrapping_add(1);
         let token = self.drag_token;
         self.drag_preparation = Some(DragPreparation {
@@ -161,6 +148,17 @@ impl ClipboardView {
             token,
             result: None,
         });
+        token
+    }
+
+    pub(super) fn prepare_memo_drag(&mut self, id: i64, cx: &mut Context<Self>) -> u64 {
+        let token = self.reset_drag_preparation(id);
+        cx.notify();
+        token
+    }
+
+    pub(super) fn prepare_card_drag(&mut self, id: i64, cx: &mut Context<Self>) -> u64 {
+        let token = self.reset_drag_preparation(id);
         self.send(Command::PrepareExternalDrag { id, token }, cx);
         token
     }
@@ -199,7 +197,7 @@ impl ClipboardView {
             Some(prepared) => prepared.token,
             None => match &drag {
                 CardDrag::History(_) => self.prepare_card_drag(id, cx),
-                CardDrag::Todo(todo) => self.prepare_memo_drag(id, &todo.snapshot.todo.text, cx),
+                CardDrag::Todo(_) => self.prepare_memo_drag(id, cx),
             },
         };
         self.external_drag = Some(CardDragSession {
@@ -289,6 +287,14 @@ impl ClipboardView {
                         if let Some(pointer) = client_pointer {
                             drag.drop_card(this, pointer, cx);
                             this.finish_external_drag(cx);
+                        } else if matches!(drag, CardDrag::Todo(_)) {
+                            this.place_todo_desk_note(
+                                drag.id(),
+                                pointer.x - offset.0,
+                                pointer.y - offset.1,
+                                cx,
+                            );
+                            this.finish_external_drag(cx);
                         } else {
                             this.fail_card_drag(tr(this.language,
                                 "拖放尚未就绪，请按住卡片移出窗口后再松开",
@@ -296,7 +302,7 @@ impl ClipboardView {
                         }
                         return None;
                     }
-                    let payload = if outside {
+                    let payload = if outside && drag.history().is_some() {
                         this.drag_preparation.as_ref().filter(|prepared| prepared.token == token)
                             .and_then(|prepared| prepared.result.clone())
                     } else { None };
@@ -490,12 +496,7 @@ impl ClipboardView {
         if !self.todo_reorder_pending {
             self.todo_drop_target = None;
         }
-        if let Some((items, total, generation)) = self.drag_snapshot.take()
-            && !self.reorder_pending
-        {
-            self.apply_snapshot(items, total, generation, cx);
-        }
-        self.finish_drag_deletions(cx);
+        self.finish_drag_updates(cx);
         cx.notify();
     }
 }

@@ -49,11 +49,15 @@ impl ClipboardView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let previous_size = self.fonts.value.card_font_size;
         self.acknowledge_save(
             result,
             |this| &mut this.fonts,
             ("字体保存失败", "Failed to save fonts"),
         );
+        if self.fonts.value.card_font_size != previous_size {
+            self.rebuild_rows_keeping_scroll();
+        }
         crate::design_system::set_fonts(self.fonts.value.clone(), cx);
         apply_theme(self.theme, window, cx);
         cx.refresh_windows();
@@ -181,6 +185,7 @@ impl ClipboardView {
                 self.close_hover_preview("theme_changed", cx);
                 self.theme = theme;
                 apply_theme(theme, window, cx);
+                self.refresh_todo_desk(cx);
                 self.is_error = false;
             }
             Err(error) => {
@@ -205,6 +210,8 @@ impl ClipboardView {
             Ok(language) => {
                 self.close_hover_preview("language_changed", cx);
                 self.language = language;
+                super::startup::apply_component_locale(language);
+                self.refresh_todo_desk(cx);
                 self.sync_search_prompt(window, cx);
                 self.group_name_input.update(cx, |input, cx| {
                     input.set_placeholder(tr(language, "分组名称", "Group name"), window, cx);
@@ -342,7 +349,7 @@ impl ClipboardView {
         self.acknowledge_save(
             result,
             |this| &mut this.todo_preference,
-            ("保存待办设置失败", "Failed to save to-do settings"),
+            ("保存待办设置失败", "Failed to save TODO settings"),
         );
         if !self.todo_preference.value.enabled && self.todos_open {
             let filter = if self.history.favorite_only() {

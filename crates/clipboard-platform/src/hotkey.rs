@@ -8,7 +8,8 @@ use windows::Win32::{
     System::Threading::GetCurrentThreadId,
     UI::{
         Input::KeyboardAndMouse::{
-            GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+            GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, MOD_WIN, RegisterHotKey,
+            UnregisterHotKey,
         },
         WindowsAndMessaging::{
             GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, MSG, PM_NOREMOVE,
@@ -18,6 +19,8 @@ use windows::Win32::{
 };
 
 const HOTKEY_ID: i32 = 1;
+
+pub(crate) type HotkeyBinding = (HOT_KEY_MODIFIERS, u32);
 
 pub use super::shortcut_parse::{
     normalize_main_shortcut, normalize_paste_shortcut, validate_paste_shortcuts,
@@ -103,12 +106,20 @@ fn pump_messages(message: &mut MSG, mut dispatch: impl FnMut(&MSG)) {
 
 pub struct Hotkey {
     thread: MessageThread,
+    win_v: bool,
+    pub(crate) binding: HotkeyBinding,
 }
 
 impl Hotkey {
+    pub(crate) fn holds_win_v(&self) -> bool {
+        self.win_v
+    }
+
     pub fn start(choice: &HotkeyPreference, events: Sender<(isize, u32)>) -> Result<Self> {
         let (modifiers, key) =
             main_hotkey_binding(choice)?.ok_or_else(|| anyhow!("快捷键已关闭"))?;
+        let win_v = modifiers == MOD_WIN && key == u32::from(b'V');
+        let _switch = win_v.then(crate::win_v::SwitchGuard::acquire).transpose()?;
         let (mut thread, registration) = MessageThread::spawn(
             "history-hotkey",
             "快捷键线程未响应",
@@ -131,7 +142,11 @@ impl Hotkey {
             },
         )?;
         match registration {
-            Ok(()) => Ok(Self { thread }),
+            Ok(()) => Ok(Self {
+                thread,
+                win_v,
+                binding: (modifiers, key),
+            }),
             Err(error) => {
                 thread.join_worker();
                 Err(anyhow!("{} 注册失败：{error}", choice.label()))
@@ -153,6 +168,7 @@ const SEQUENCE_ADVANCE_ID: i32 = 300;
 
 pub struct PasteHotkeys {
     thread: MessageThread,
+    pub(crate) bindings: Vec<HotkeyBinding>,
 }
 
 impl PasteHotkeys {
@@ -172,11 +188,12 @@ impl PasteHotkeys {
         validate_sequence_shortcut(shortcuts, sequence_shortcut, main_hotkey)?;
         let shortcuts = shortcuts.clone();
         let sequence_shortcut = sequence_shortcut.to_owned();
-        let (mut thread, (failures, registered_any)) = MessageThread::spawn(
+        let (mut thread, (failures, bindings)) = MessageThread::spawn(
             "paste-hotkeys",
             "快速粘贴快捷键线程未响应",
             move |thread_id, message, ready| {
                 let mut registered = Vec::new();
+                let mut bindings = Vec::new();
                 let mut failures = Vec::new();
                 let mut sequence_id_registered = false;
                 if !sequence_shortcut.trim().is_empty() {
@@ -192,6 +209,7 @@ impl PasteHotkeys {
                     } {
                         Ok(()) => {
                             registered.push(SEQUENCE_ADVANCE_ID);
+                            bindings.push((parsed.modifiers, parsed.key));
                             sequence_id_registered = true;
                         }
                         Err(error) => failures.push(PasteRegistrationWarning {
@@ -227,7 +245,10 @@ impl PasteHotkeys {
                                     parsed.modifiers | MOD_NOREPEAT
                                 };
                                 match unsafe { RegisterHotKey(None, id, modifiers, key) } {
-                                    Ok(()) => registered.push(id),
+                                    Ok(()) => {
+                                        registered.push(id);
+                                        bindings.push((parsed.modifiers, key));
+                                    }
                                     Err(error) => failures.push(PasteRegistrationWarning {
                                         slot,
                                         favorite,
@@ -239,7 +260,7 @@ impl PasteHotkeys {
                     }
                 }
                 let registered_any = !registered.is_empty();
-                let _ = ready.send((thread_id, (failures, registered_any)));
+                let _ = ready.send((thread_id, (failures, bindings)));
                 if registered_any {
                     pump_messages(message, |message| {
                         if message.message != WM_HOTKEY {
@@ -269,7 +290,7 @@ impl PasteHotkeys {
                 }
             },
         )?;
-        if !registered_any && !failures.is_empty() {
+        if bindings.is_empty() && !failures.is_empty() {
             thread.join_worker();
             return Err(anyhow!(
                 "全部 {} 个快速粘贴组合键无法注册（如 {}）；请在设置 → 快捷键中更换组合键或关闭快速粘贴",
@@ -277,7 +298,7 @@ impl PasteHotkeys {
                 failures[0],
             ));
         }
-        Ok((Self { thread }, failures))
+        Ok((Self { thread, bindings }, failures))
     }
 }
 

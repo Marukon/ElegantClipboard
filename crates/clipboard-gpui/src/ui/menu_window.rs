@@ -1,33 +1,26 @@
+use super::menu_host::{MENU_SHADOW, MenuPlacement};
+use super::menu_rows::{
+    MenuRows, RowKind, collect_menu_rows, hit_row, next_submenu, submenu_row_top,
+};
 use super::*;
-use gpui_kit::Size as Extent;
 use gpui_kit::component::menu::PopupMenu;
+use gpui_kit::{AvailableSpace, Size};
 
-use std::cell::RefCell;
-
-const MENU_SLOT: f32 = 328.;
-const MENU_HEIGHT: f32 = 480.;
-const MENU_SHADOW: f32 = 8.;
-const SUBMENU_ROOM: f32 = 320.;
-// PopupMenu rows are rems(1.625), with p_1 padding and gap_y_0p5.
-const MENU_ITEM_REM: f32 = 1.625;
-const MENU_PAD_REM: f32 = 0.25;
-const MENU_GAP_REM: f32 = 0.125;
-
-type MenuBuild = Box<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
-type PlacedKey = (i32, i32, i32, i32);
+pub(super) struct PendingMenu {
+    menu: Entity<PopupMenu>,
+    rows: MenuRows,
+    placement: MenuPlacement,
+}
 
 pub(super) struct HistoryMenuWindow {
-    menu: Option<Entity<PopupMenu>>,
-    build: Option<MenuBuild>,
+    menu: Entity<PopupMenu>,
+    content_bounds: Bounds<Pixels>,
+    rows: MenuRows,
+    is_submenu: bool,
     armed: bool,
-    shown: Rc<Cell<bool>>,
-    flyout: Rc<Cell<bool>>,
-    rows: Rc<RefCell<Vec<RowKind>>>,
-    menu_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    anchor: Point<Pixels>,
-    screen: Bounds<Pixels>,
-    fitted: Rc<Cell<Option<PlacedKey>>>,
-    _activation: Subscription,
+    active_submenu: Option<usize>,
+    submenu_generation: u64,
+    submenu: Option<WindowHandle<Self>>,
 }
 
 impl HistoryMenuWindow {
@@ -36,476 +29,278 @@ impl HistoryMenuWindow {
         window: &mut Window,
         cx: &mut App,
         owner: Entity<ClipboardView>,
-        build: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+        build: impl FnOnce(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu,
     ) {
+        let placement = match MenuPlacement::new(window, cx, position, None) {
+            Ok(placement) => placement,
+            Err(error) => {
+                tracing::warn!(%error, "failed to position history menu");
+                return;
+            }
+        };
+        let (menu, rows) = collect_menu_rows(|| PopupMenu::build(window, cx, build));
         owner.update(cx, |view, cx| {
             view.close_hover_preview("history_menu_opening", cx);
-            if let Some(existing) = view.history_menu_window.take() {
-                let _ = existing.update(cx, |_, window, _| window.remove_window());
-            }
+            view.close_history_menu(cx);
+            view.pending_history_menu = Some(PendingMenu {
+                menu,
+                rows,
+                placement,
+            });
+            cx.notify();
         });
-        let cursor = window.bounds().origin + position;
-        let screen = window
-            .display(cx)
-            .map_or(window.bounds(), |display| display.visible_bounds());
-        // Hidden until the first layout. One slot is enough to measure the
-        // menu; the window is resized to that size before it is shown.
-        let width = px(MENU_SLOT).min(screen.size.width);
-
-        let height = px(MENU_HEIGHT).min(screen.size.height);
-        let origin_x = cursor
-            .x
-            .clamp(screen.left(), (screen.right() - width).max(screen.left()));
-        let mut origin_y = cursor.y;
-        if origin_y + height > screen.bottom() {
-            origin_y = (screen.bottom() - height).max(screen.top());
-        }
-        let display_id = window.display(cx).map(|display| display.id());
-        let weak = owner.downgrade();
-        let release_owner = weak.clone();
-        let opened = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    point(origin_x, origin_y),
-                    size(width, height),
-                ))),
-                display_id,
-                titlebar: None,
-                kind: WindowKind::PopUp,
-                window_background: WindowBackgroundAppearance::Transparent,
-                focus: false,
-                show: false,
-                is_movable: false,
-                is_resizable: false,
-                is_minimizable: false,
-                window_min_size: Some(size(px(1.), px(1.))),
-                app_id: Some("com.aslant.ElegantClipboard.menu".into()),
-                ..Default::default()
-            },
-            {
-                move |window, cx| {
-                    cx.new(|cx| {
-                        let armed = window.is_window_active();
-                        let _activation = cx.observe_window_activation(
-                            window,
-                            |this: &mut HistoryMenuWindow, window, _| {
-                                if window.is_window_active() {
-                                    this.armed = true;
-                                } else if this.armed {
-                                    window.remove_window();
-                                }
-                            },
-                        );
-                        window_lifecycle::bind_satellite_release(release_owner, window, cx);
-                        HistoryMenuWindow {
-                            menu: None,
-                            build: Some(Box::new(build)),
-                            armed,
-                            shown: Rc::new(Cell::new(false)),
-                            flyout: Rc::new(Cell::new(false)),
-                            rows: Rc::new(RefCell::new(Vec::new())),
-                            menu_bounds: Rc::new(Cell::new(None)),
-                            anchor: cursor,
-                            screen,
-                            fitted: Rc::new(Cell::new(None)),
-                            _activation,
-                        }
-                    })
-                }
-            },
-        );
-        if let Ok(opened) = opened {
-            let bounds = Bounds::new(point(origin_x, origin_y), size(width, height));
-            let scale = window.scale_factor();
-            let native = opened
-                .update(cx, |_, menu_window, _| {
-                    native_window::window_id(menu_window)
-                })
-                .ok()
-                .flatten();
-            if let Some(native) = native {
-                place_menu_window(native, bounds, scale);
-            }
-            if let Some(owner) = weak.upgrade() {
-                owner.update(cx, |view, _| view.history_menu_window = Some(opened.into()));
-            }
-        }
     }
-}
 
-#[cfg(target_os = "macos")]
-fn place_menu_window(native: isize, bounds: Bounds<Pixels>, _scale: f32) {
-    native_window::prepare_menu_window(native);
-    // AppKit takes logical points, including on Retina displays. Resize first
-    // because setContentSize can move the top edge of the native window.
-    let result = clipboard_platform::external_drag::resize_drag_preview(
-        native,
-        f32::from(bounds.size.width).round() as i32,
-        f32::from(bounds.size.height).round() as i32,
-    )
-    .and_then(|()| {
-        clipboard_platform::external_drag::move_drag_preview(
-            native,
-            f32::from(bounds.left()).round() as i32,
-            f32::from(bounds.top()).round() as i32,
-        )
-    });
-    if let Err(error) = result {
-        tracing::warn!(%error, "failed to position macOS menu window");
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn place_menu_window(native: isize, bounds: Bounds<Pixels>, scale: f32) {
-    #[cfg(windows)]
-    let _ = crate::native::preview::suppress_activation(native);
-    #[cfg(windows)]
-    let _ = crate::native::preview::set_bounds(native, bounds, scale);
-    #[cfg(not(windows))]
-    {
-        let _ = clipboard_platform::external_drag::move_drag_preview(
-            native,
-            (f32::from(bounds.left()) * scale).round() as i32,
-            (f32::from(bounds.top()) * scale).round() as i32,
-        );
-        let _ = clipboard_platform::external_drag::resize_drag_preview(
-            native,
-            (f32::from(bounds.size.width) * scale).round() as i32,
-            (f32::from(bounds.size.height) * scale).round() as i32,
-        );
-    }
-}
-
-fn close_menu_window(_: &MouseDownEvent, window: &mut Window, cx: &mut App) {
-    cx.stop_propagation();
-    window.remove_window();
-}
-
-// PopupMenu reads theme.radius while it renders, which is after this function
-// returns but still inside the window update. global_mut skips Theme::update,
-// whose refresh would draw every window again. The deferred restore runs when
-// that update ends, after this window's draw.
-fn use_card_radius(cx: &mut Context<HistoryMenuWindow>) {
-    let radius = crate::card_radius::card_radius(cx);
-    let previous = gpui_kit::component::Theme::global(cx).radius;
-    if previous == radius {
-        return;
-    }
-    gpui_kit::component::Theme::global_mut(cx).radius = radius;
-    cx.defer(move |cx| {
-        gpui_kit::component::Theme::global_mut(cx).radius = previous;
-    });
-}
-
-// Without this width the window clips the submenu painted past the menu's right edge.
-fn fitted_menu_bounds(
-    anchor: Point<Pixels>,
-    screen: Bounds<Pixels>,
-    menu: Extent<Pixels>,
-    flyout: bool,
-) -> Bounds<Pixels> {
-    let pad = px(MENU_SHADOW);
-    let width = if flyout {
-        menu.width + pad + px(SUBMENU_ROOM) + px(1.)
-    } else {
-        menu.width + pad * 2.
-    };
-    let width = width.min(screen.size.width).max(px(1.));
-    let height = (menu.height + pad * 2.).min(screen.size.height).max(px(1.));
-    let mut origin_x = anchor.x - pad;
-    let mut origin_y = anchor.y - pad;
-    if origin_y + height > screen.bottom() {
-        origin_y = anchor.y - height + pad;
-    }
-    if origin_x + width > screen.right() {
-        origin_x = screen.right() - width;
-    }
-    origin_x = origin_x.max(screen.left());
-    origin_y = origin_y.max(screen.top());
-    Bounds::new(point(origin_x, origin_y), size(width, height))
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum RowKind {
-    Item,
-    Submenu,
-    Separator,
-}
-
-thread_local! {
-    static MENU_ROWS: Cell<Option<Rc<RefCell<Vec<RowKind>>>>> = const { Cell::new(None) };
-}
-
-pub(super) fn note_menu_row(kind: RowKind) {
-    MENU_ROWS.with(|current| {
-        if let Some(rows) = current.take() {
-            rows.borrow_mut().push(kind);
-            current.set(Some(rows));
-        }
-    });
-}
-
-fn pointer_wants_flyout(
-    menu: Bounds<Pixels>,
-    pointer: Point<Pixels>,
-    rows: &[RowKind],
-    rem: Pixels,
-    open: bool,
-) -> bool {
-    let item = rem * MENU_ITEM_REM;
-    let gap = rem * MENU_GAP_REM;
-    let pad = rem * MENU_PAD_REM;
-    let mut y = menu.top() + pad;
-    let mut on_submenu = false;
-    let mut on_other = false;
-    for row in rows {
-        let advance = match row {
-            RowKind::Separator => rem * MENU_GAP_REM * 2. + px(2.) + gap,
-            RowKind::Item | RowKind::Submenu => {
-                if pointer.y >= y
-                    && pointer.y < y + item
-                    && pointer.x >= menu.left()
-                    && pointer.x <= menu.right()
-                {
-                    on_submenu |= matches!(row, RowKind::Submenu);
-                    on_other |= matches!(row, RowKind::Item);
-                }
-                item + gap
-            }
-        };
-        y += advance;
-    }
-    // The kit keeps a submenu open until another row is hovered. Shrinking
-    // before that paints the submenu back over the parent.
-    if on_submenu {
-        return true;
-    }
-    if on_other {
-        return false;
-    }
-    open
-}
-
-fn placed_key(bounds: Bounds<Pixels>) -> PlacedKey {
-    (
-        f32::from(bounds.origin.x).round() as i32,
-        f32::from(bounds.origin.y).round() as i32,
-        f32::from(bounds.size.width).round() as i32,
-        f32::from(bounds.size.height).round() as i32,
-    )
-}
-
-impl HistoryMenuWindow {
-    fn sync_flyout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.shown.get() {
-            return;
-        }
-        let Some(menu) = self.menu_bounds.get() else {
-            return;
-        };
-        let wants = pointer_wants_flyout(
+    fn show(
+        pending: PendingMenu,
+        measured: Size<Pixels>,
+        owner: Option<WeakEntity<ClipboardView>>,
+        cx: &mut App,
+    ) -> anyhow::Result<WindowHandle<Self>> {
+        let PendingMenu {
             menu,
-            window.mouse_position(),
-            &self.rows.borrow(),
-            window.rem_size(),
-            self.flyout.get(),
-        );
-        if wants == self.flyout.get() {
-            return;
+            rows,
+            placement,
+        } = pending;
+        let (options, bounds) = placement.options(measured);
+        let pad = px(MENU_SHADOW);
+        let content_bounds = Bounds::new(point(pad, pad), measured);
+        let opened = cx.open_window(options, move |window, cx| {
+            cx.new(|cx| Self::new(menu, content_bounds, rows, owner, window, cx))
+        })?;
+        let native = opened.update(cx, |_, window, _| native_window::window_id(window))?;
+        if let Some(native) = native
+            && let Err(error) = placement.reveal(native, bounds)
+        {
+            let _ = opened.update(cx, |this, window, cx| this.close(window, cx));
+            return Err(error);
         }
-        let Some(native) = native_window::window_id(window) else {
-            return;
-        };
-        let placed = fitted_menu_bounds(self.anchor, self.screen, menu.size, wants);
-        place_menu_window(native, placed, window.scale_factor());
-        window.bounds_changed(cx);
-        // This layout needs the new viewport, but GPUI drops refreshes during a draw.
-        window.defer(cx, Window::bounds_changed);
-        self.fitted.set(Some(placed_key(placed)));
-        self.flyout.set(wants);
+        Ok(opened)
     }
+
+    fn new(
+        menu: Entity<PopupMenu>,
+        content_bounds: Bounds<Pixels>,
+        rows: MenuRows,
+        owner: Option<WeakEntity<ClipboardView>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let is_submenu = owner.is_none();
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.armed = true;
+            } else if this.armed {
+                this.close(window, cx);
+            }
+        })
+        .detach();
+        cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
+            // The visual trigger is a Kit ElementItem; its click must not dismiss the flyout.
+            if window.last_input_was_keyboard()
+                || !matches!(this.hit(window), Some(RowKind::Submenu(_)))
+            {
+                this.close(window, cx);
+            }
+        })
+        .detach();
+        for submenu in &rows.submenus {
+            cx.subscribe_in(submenu, window, |this, _, _: &DismissEvent, window, cx| {
+                this.close(window, cx);
+            })
+            .detach();
+        }
+        if let Some(owner) = owner {
+            window_lifecycle::bind_satellite_release(owner, window, cx);
+            cx.on_release(|this, cx| this.close_submenu(cx)).detach();
+        }
+        Self {
+            menu,
+            content_bounds,
+            rows,
+            is_submenu,
+            armed: window.is_window_active(),
+            active_submenu: None,
+            submenu_generation: 0,
+            submenu: None,
+        }
+    }
+
+    pub(super) fn close(&mut self, window: &mut Window, cx: &mut App) {
+        self.close_submenu(cx);
+        window.remove_window();
+    }
+
+    fn close_submenu(&mut self, cx: &mut App) {
+        if let Some(submenu) = self.submenu.take() {
+            let _ = submenu.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    fn close_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if self.is_submenu {
+            self.menu.update(cx, |_, cx| cx.emit(DismissEvent));
+        }
+        self.close(window, cx);
+    }
+
+    fn hit(&self, window: &Window) -> Option<RowKind> {
+        hit_row(
+            self.content_bounds,
+            window.mouse_position(),
+            &self.rows.kinds,
+            window.rem_size(),
+        )
+    }
+
+    fn submenu_probe(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        if self.rows.submenus.is_empty() {
+            return None;
+        }
+        let target = next_submenu(self.active_submenu, self.hit(window));
+        if target == self.active_submenu {
+            return None;
+        }
+        self.active_submenu = target;
+        self.submenu_generation += 1;
+        let generation = self.submenu_generation;
+        if let Some(submenu) = self.submenu.take() {
+            cx.defer(move |cx| {
+                let _ = submenu.update(cx, |_, window, _| window.remove_window());
+            });
+        }
+        let index = target?;
+        let bounds = self.content_bounds;
+        let rem = window.rem_size();
+        let overlap = rem * 0.25;
+        let flipped_overlap = if cfg!(windows) { overlap } else { rem * 0.75 };
+        let top = submenu_row_top(bounds, &self.rows.kinds, index, rem)? - rem;
+        let placement = match MenuPlacement::new(
+            window,
+            cx,
+            point(bounds.right() - overlap, top),
+            Some(bounds.left() + flipped_overlap),
+        ) {
+            Ok(placement) => placement,
+            Err(error) => {
+                tracing::warn!(%error, "failed to position history submenu");
+                return None;
+            }
+        };
+        let pending = PendingMenu {
+            menu: self.rows.submenus[index].clone(),
+            rows: MenuRows::default(),
+            placement,
+        };
+        let parent = cx.entity().downgrade();
+        Some(measure_menu(pending.menu.clone(), move |measured, cx| {
+            let Some(parent) = parent.upgrade() else {
+                return;
+            };
+            if parent.read(cx).submenu_generation != generation {
+                return;
+            }
+            match Self::show(pending, measured, None, cx) {
+                Ok(submenu) => parent.update(cx, |this, _| this.submenu = Some(submenu)),
+                Err(error) => tracing::warn!(%error, "failed to open history submenu"),
+            }
+        }))
+    }
+}
+
+impl ClipboardView {
+    pub(super) fn history_menu_probe(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let menu = self.pending_history_menu.as_ref()?.menu.clone();
+        let owner = cx.entity().downgrade();
+        Some(measure_menu(menu.clone(), move |measured, cx| {
+            let Some(owner) = owner.upgrade() else { return };
+            let pending = owner.update(cx, |view, _| {
+                view.pending_history_menu
+                    .take_if(|pending| pending.menu == menu)
+            });
+            let Some(pending) = pending else { return };
+            match HistoryMenuWindow::show(pending, measured, Some(owner.downgrade()), cx) {
+                Ok(opened) => owner.update(cx, |view, _| {
+                    view.history_menu_window = Some(opened);
+                }),
+                Err(error) => tracing::warn!(%error, "failed to open history menu"),
+            }
+        }))
+    }
+}
+
+fn menu_panel(menu: Entity<PopupMenu>, cx: &App) -> Div {
+    div()
+        .max_w(px(320.))
+        .font_family(cx.theme().font_family.clone())
+        .child(menu)
+}
+
+// Measure in the existing window without painting or hit-testing there. Each native
+// surface opens at its final size, including Wayland popups that cannot move themselves.
+fn measure_menu(
+    menu: Entity<PopupMenu>,
+    measured: impl FnOnce(Size<Pixels>, &mut App) + 'static,
+) -> impl IntoElement {
+    canvas(
+        move |_, window, cx| {
+            let measured_size = menu_panel(menu, cx).into_any_element().layout_as_root(
+                size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                window,
+                cx,
+            );
+            cx.defer(move |cx| measured(measured_size, cx));
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size(px(0.))
+}
+
+fn right_click_dismiss(cx: &Context<HistoryMenuWindow>) -> impl IntoElement + use<> {
+    let host = cx.entity().downgrade();
+    canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            let host = host.clone();
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture && event.button == MouseButton::Right {
+                    let _ = host.update(cx, |this, cx| this.close_from_input(window, cx));
+                }
+            });
+        },
+    )
+    .absolute()
+    .size(px(0.))
 }
 
 impl Render for HistoryMenuWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // On macOS, keep the clear native background prepared before showing.
-        // GPUI's Transparent setter restores a nonzero alpha for window shadows.
-        #[cfg(not(target_os = "macos"))]
-        window.set_background_appearance(WindowBackgroundAppearance::Transparent);
-        use_card_radius(cx);
-        // This standalone menu has no Kit Root to apply the interface font scale.
-        window.set_rem_size(cx.theme().font_size);
-        if self.menu.is_none()
-            && let Some(build) = self.build.take()
-        {
-            let rows = self.rows.clone();
-            MENU_ROWS.with(|current| current.set(Some(rows)));
-            self.menu = Some(PopupMenu::build(window, cx, move |menu, window, cx| {
-                build(menu, window, cx)
-            }));
-            MENU_ROWS.with(|current| current.set(None));
+        let radius = crate::card_radius::card_radius(cx);
+        let previous = gpui_kit::component::Theme::global(cx).radius;
+        if previous != radius {
+            gpui_kit::component::Theme::global_mut(cx).radius = radius;
+            cx.defer(move |cx| gpui_kit::component::Theme::global_mut(cx).radius = previous);
         }
-        self.sync_flyout(window, cx);
-        let menu = self.menu.clone();
-        let anchor = self.anchor;
-        let screen = self.screen;
-        let fitted = self.fitted.clone();
-        let flyout = self.flyout.clone();
-        let menu_bounds = self.menu_bounds.clone();
-        let shown = self.shown.clone();
+        window.set_rem_size(cx.theme().font_size);
+        let probe = self.submenu_probe(window, cx);
         div()
             .size_full()
             .occlude()
             .flex()
             .flex_col()
             .items_start()
-            .font_family(cx.theme().font_family.clone())
-            .on_mouse_down(MouseButton::Left, close_menu_window)
-            .on_mouse_down(MouseButton::Right, close_menu_window)
-            .when_some(menu, |layer, menu| {
-                layer.child(
-                    div().m(px(MENU_SHADOW)).max_w(px(320.)).child(menu).child(
-                        canvas(
-                            move |bounds, window, cx| {
-                                if bounds.size.width < px(1.) || bounds.size.height < px(1.) {
-                                    return;
-                                }
-                                menu_bounds.set(Some(bounds));
-                                let placed =
-                                    fitted_menu_bounds(anchor, screen, bounds.size, flyout.get());
-                                let Some(native) = native_window::window_id(window) else {
-                                    return;
-                                };
-                                let key = placed_key(placed);
-                                if fitted.get() == Some(key) {
-                                    return;
-                                }
-                                fitted.set(Some(key));
-                                let scale = window.scale_factor();
-                                let reveal = !shown.get();
-                                shown.set(true);
-                                cx.defer(move |_| {
-                                    place_menu_window(native, placed, scale);
-                                    if reveal {
-                                        let _ =
-                                            clipboard_platform::external_drag::show_drag_preview(
-                                                native,
-                                            );
-                                    }
-                                });
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full(),
-                    ),
-                )
-            })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{MENU_SHADOW, RowKind, fitted_menu_bounds, pointer_wants_flyout};
-    use gpui_kit::{Bounds, Pixels, point, px, size};
-
-    fn screen() -> Bounds<Pixels> {
-        Bounds::new(point(px(0.), px(0.)), size(px(1200.), px(800.)))
-    }
-
-    #[test]
-    fn closed_menu_window_matches_the_menu_not_a_fixed_slot() {
-        let menu = size(px(240.), px(300.));
-        let anchor = point(px(400.), px(200.));
-        let bounds = fitted_menu_bounds(anchor, screen(), menu, false);
-        assert_eq!(bounds.size, size(px(256.), px(316.)));
-        assert_eq!(bounds.origin, point(px(392.), px(192.)));
-    }
-
-    #[test]
-    fn menu_near_the_bottom_flips_above_the_cursor() {
-        let menu = size(px(240.), px(120.));
-        let anchor = point(px(100.), px(760.));
-        let bounds = fitted_menu_bounds(anchor, screen(), menu, false);
-        assert_eq!(bounds.bottom(), anchor.y + px(MENU_SHADOW));
-    }
-
-    #[test]
-    fn open_flyout_includes_the_submenu() {
-        let menu = size(px(240.), px(300.));
-        let anchor = point(px(400.), px(200.));
-        let bounds = fitted_menu_bounds(anchor, screen(), menu, true);
-        assert_eq!(bounds.size, size(px(569.), px(316.)));
-        assert_eq!(bounds.origin, point(px(392.), px(192.)));
-    }
-
-    #[test]
-    fn flyout_stays_closed_until_the_pointer_is_on_its_row() {
-        let menu = Bounds::new(point(px(0.), px(0.)), size(px(240.), px(300.)));
-        let rows = [RowKind::Item, RowKind::Item, RowKind::Submenu];
-        let rem = px(16.);
-        assert!(pointer_wants_flyout(
-            menu,
-            point(px(20.), px(70.)),
-            &rows,
-            rem,
-            false,
-        ));
-        assert!(!pointer_wants_flyout(
-            menu,
-            point(px(20.), px(40.)),
-            &rows,
-            rem,
-            false,
-        ));
-        assert!(pointer_wants_flyout(
-            menu,
-            point(px(300.), px(100.)),
-            &rows,
-            rem,
-            true,
-        ));
-        assert!(!pointer_wants_flyout(
-            menu,
-            point(px(300.), px(100.)),
-            &rows,
-            rem,
-            false,
-        ));
-        assert!(!pointer_wants_flyout(
-            menu,
-            point(px(20.), px(40.)),
-            &rows,
-            rem,
-            true,
-        ));
-        assert!(pointer_wants_flyout(
-            menu,
-            point(px(20.), px(200.)),
-            &rows,
-            rem,
-            true,
-        ));
-    }
-
-    #[test]
-    fn row_after_a_separator_closes_the_flyout() {
-        let menu = Bounds::new(point(px(0.), px(0.)), size(px(240.), px(300.)));
-        let rows = [
-            RowKind::Item,
-            RowKind::Submenu,
-            RowKind::Separator,
-            RowKind::Item,
-        ];
-        let rem = px(16.);
-        assert!(!pointer_wants_flyout(
-            menu,
-            point(px(20.), px(90.)),
-            &rows,
-            rem,
-            true,
-        ));
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_from_input(window, cx)),
+            )
+            .child(right_click_dismiss(cx))
+            .child(menu_panel(self.menu.clone(), cx).m(px(MENU_SHADOW)))
+            .children(probe)
     }
 }

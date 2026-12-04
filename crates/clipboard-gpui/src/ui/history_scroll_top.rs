@@ -111,7 +111,7 @@ impl ClipboardView {
     ) {
         match action {
             FloatingAction::ScrollTop => self.animate_scroll_to_top(cx),
-            FloatingAction::AddTodo => self.open_todo_editor(None, String::new(), window, cx),
+            FloatingAction::AddTodo => self.open_todo_editor(None, window, cx),
         }
         cx.notify();
     }
@@ -125,7 +125,7 @@ impl ClipboardView {
         let position = &self.scroll_top_position;
         let label = match action {
             FloatingAction::ScrollTop => tr(self.language, "返回顶部", "Back to top"),
-            FloatingAction::AddTodo => tr(self.language, "添加备忘录", "Add memo"),
+            FloatingAction::AddTodo => tr(self.language, "打开待办编辑器", "Open TODO editor"),
         };
         div()
             .absolute()
@@ -186,7 +186,8 @@ impl ClipboardView {
                         .tooltip(label)
                         .accessibility_label(label)
                         .disabled(
-                            action == FloatingAction::AddTodo && self.todo_editor_unavailable(),
+                            action == FloatingAction::AddTodo
+                                && (self.todo_mutation_pending() || self.todo_editor_unavailable()),
                         )
                         .on_click(cx.listener(
                             move |this, event, window, cx| {

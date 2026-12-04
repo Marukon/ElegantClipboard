@@ -46,6 +46,10 @@ impl ClipboardView {
             return;
         }
         self.paste_state.set_handoff(true);
+        #[cfg(windows)]
+        if let Some(interceptor) = &self.key_interceptor {
+            interceptor.expect_paste_return(target);
+        }
         let pending = match paste::PendingPaste::begin(
             target,
             clipboard_sequence,
@@ -54,6 +58,10 @@ impl ClipboardView {
         ) {
             Ok(pending) => pending,
             Err(error) => {
+                #[cfg(windows)]
+                if let Some(interceptor) = &self.key_interceptor {
+                    interceptor.cancel_paste_return();
+                }
                 self.paste_state.set_handoff(false);
                 self.interrupt_paste_except(None);
                 self.set_feedback_message(localize_service_message(
@@ -81,7 +89,10 @@ impl ClipboardView {
                         if !this.paste_state.delivering(request_id) {
                             return true;
                         }
-                        match pending.try_send() {
+                        match pending.try_send(
+                            #[cfg(target_os = "linux")]
+                            this.key_interceptor.as_ref(),
+                        ) {
                             Ok(false) => return false,
                             Ok(true) => {
                                 if sound::enabled(
