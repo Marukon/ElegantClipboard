@@ -8,18 +8,22 @@ mod diagnostics_events;
 mod drag;
 mod drag_visual;
 mod editor_actions;
+mod editor_document;
 mod editor_window;
 mod events;
 mod external_drag;
 mod favorite_drop;
 use favorite_drop::FavoriteDropZone;
+mod card_note;
 mod file_cards;
 mod group_select;
 mod groups;
 mod history_card;
 mod history_events;
+mod history_geometry;
 mod history_list;
 mod history_scroll_top;
+mod history_translation;
 mod hover_content;
 mod hover_curve;
 mod hover_information;
@@ -27,11 +31,14 @@ mod hover_lifecycle;
 mod hover_popup;
 mod hover_surface;
 mod hover_window;
+mod smooth_scroll;
 use hover_window::HoverPreviewWindowView;
 mod image_assets;
 mod key_intercept;
 mod legacy_migration;
 mod list_surface;
+mod menu_host;
+mod menu_rows;
 mod menu_window;
 mod native_health;
 mod navigation;
@@ -65,6 +72,8 @@ mod settings_retention;
 mod settings_shortcuts;
 mod settings_storage;
 mod settings_todos;
+mod settings_translation;
+mod settings_webdav;
 mod settings_window;
 mod settings_window_effect;
 mod shortcut_events;
@@ -76,15 +85,23 @@ pub mod startup_import;
 mod storage;
 mod theme_color;
 mod thumbnail_cache;
+mod todo_asset_images;
 mod todo_card;
+mod todo_checklist;
+mod todo_desk;
 mod todo_drag;
+mod todo_editor;
 mod todo_layout;
 mod todo_motion;
 mod todo_notice;
-mod todo_toast;
 mod todos;
+mod translation_events;
+mod translation_window;
 mod update_events;
 mod view_init;
+mod webdav_events;
+#[cfg(windows)]
+mod win_v;
 mod window_lifecycle;
 mod window_render;
 mod window_show;
@@ -92,7 +109,7 @@ mod window_show;
 pub use startup::run;
 
 use file_cards::{FileCardInfo, image_file_dimensions, image_file_record, single_file_image_path};
-use navigation::{history_row_height, history_top_row, show_history_scroll_to_top};
+use navigation::{history_top_row, show_history_scroll_to_top};
 use presentation::{
     SettingsDangerDialog, apply_theme, dialog_copy, dialog_footer, dialog_shell, dialog_title,
     format_bytes, localize_service_message, open_reset_application_dialog,
@@ -118,12 +135,11 @@ use crate::{
     options::Options,
     state::{
         HistoryReload, HistoryState, PreviewState, drag_edge_target_index, format_card_time,
-        next_drag_scroll_index, reorder_pixel_offsets, source_app_parts, source_app_visible_name,
-        toggle_batch_mark,
+        next_drag_scroll_index, source_app_parts, source_app_visible_name, toggle_batch_mark,
     },
 };
 use clipboard_core::{
-    ContentCategory, FilePreviewEntry, MemoKind, PreviewContent, TextTransform, Todo, TodoStatus,
+    ContentCategory, FilePreviewEntry, PreviewContent, TextTransform, Todo, TodoStatus,
     backup::BackupReport,
     database::{ClipboardItem as DbClipboardItem, Group},
     preferences::{
@@ -203,6 +219,9 @@ gpui_kit::actions!(
     ]
 );
 
+#[cfg(any(windows, target_os = "linux"))]
+gpui_kit::actions!(history, [ActivateSearchInput]);
+
 #[derive(Clone)]
 struct StartupMode {
     monitoring: bool,
@@ -258,11 +277,14 @@ enum HistoryMenuAction {
     CopyPath,
     CopyAsFile,
     Edit,
+    Translate,
     EditNote,
     Reveal,
     SaveAs(String),
     ToggleFavorite,
-    TogglePin,
+    TogglePin {
+        favorite_only: bool,
+    },
     MoveToGroup,
     /// 进入多选并勾选本条（非整表全选）。
     Select,
@@ -283,12 +305,18 @@ enum HistoryConfirmation {
 
 struct ClipboardView {
     service: Service,
+    webdav: webdav_events::WebDavState,
+    translation: translation_events::TranslationUi,
     main_window: AnyWindowHandle,
     _tray: Option<TrayIcon>,
     tray_sender: async_channel::Sender<TrayCommand>,
     tray_enabled: Rc<Cell<bool>>,
     _tray_events: Task<()>,
     hotkey: Option<Hotkey>,
+    #[cfg(windows)]
+    win_v_replacement: bool,
+    #[cfg(windows)]
+    win_v_change: Option<Task<()>>,
     hotkey_sender: async_channel::Sender<(isize, u32)>,
     _hotkey_events: Task<()>,
     paste_hotkeys: Option<PasteHotkeys>,
@@ -299,10 +327,9 @@ struct ClipboardView {
     _outside_click_monitor: Option<OutsideClickMonitor>,
     _outside_click_events: Task<()>,
     #[cfg(not(target_os = "macos"))]
-    _key_interceptor: Option<KeyInterceptor>,
+    key_interceptor: Option<KeyInterceptor>,
     #[cfg(not(target_os = "macos"))]
     _key_intercept_events: Task<()>,
-    typing_activation: Option<Task<()>>,
     exiting: Rc<Cell<bool>>,
     history: HistoryState,
     file_card_info: HashMap<i64, FileCardInfo>,
@@ -313,9 +340,11 @@ struct ClipboardView {
     selected_todo: Option<i64>,
     todos: Vec<Todo>,
     todos_pending: bool,
-    todo_draft: Option<todos::TodoDraft>,
+    todo_revision: u64,
+    memo_preview: Option<i64>,
+    todo_draft: Option<todo_editor::TodoDraft>,
+    todo_details_dirty: bool,
     todo_edit_saving: bool,
-    todo_notice: Option<todos::TodoNotice>,
     todo_layout: Rc<RefCell<todo_layout::TodoListLayout>>,
     list_surface: Entity<list_surface::ListSurface>,
     list_chrome: Entity<list_surface::ListChrome>,
@@ -325,6 +354,7 @@ struct ClipboardView {
     todo_scroll: VirtualListScrollHandle,
     todo_reorder_pending: bool,
     todo_drop_target: Option<DropTarget>,
+    todo_desk: todo_desk::TodoDesk,
     group_name_input: Entity<InputState>,
     group_editor_open: bool,
     group_rename_id: Option<i64>,
@@ -353,7 +383,8 @@ struct ClipboardView {
     editor: PreviewState,
     /// 正文编辑的独立窗口。备注仍用主窗口对话框。
     editor_window: Option<AnyWindowHandle>,
-    editor_input: Option<(Entity<EditorState>, Rope)>,
+    editor_main_level: Option<native_window::MainWindowLevel>,
+    editor_input: Option<Entity<editor_document::EditorDocument>>,
     editor_discard_open: bool,
     note_input: Entity<InputState>,
     note_original: Option<Rope>,
@@ -371,6 +402,8 @@ struct ClipboardView {
     initial_window_bounds: Option<Bounds<Pixels>>,
     thumbnails: thumbnail_cache::ThumbnailCache,
     thumbnail_scale: f32,
+    pending_pages: std::collections::HashSet<usize>,
+    paging_generation: u64,
     _thumbnail_maintenance: Task<()>,
     hover_preview: PreviewState,
     hover_popup: Option<AnyWindowHandle>,
@@ -380,9 +413,16 @@ struct ClipboardView {
     hover_preference: PendingPref<HoverPreviewPreference>,
     save_as_pending: Option<i64>,
     list_focus: FocusHandle,
+    /// Set when direction keys move the history row. Pointer activation clears it.
+    keyboard_row_actions: bool,
     scroll: VirtualListScrollHandle,
+    list_smooth_scroll: smooth_scroll::SmoothScroll,
     scroll_to_top_task: Option<Task<()>>,
+    scroll_to_top_generation: Option<u64>,
     scroll_top_position: history_scroll_top::ScrollTopPosition,
+    // A new query can be pending while the previous snapshot is still drawable.
+    history_search: SharedString,
+    row_search: SharedString,
     row_sizes: Rc<Vec<gpui_kit::Size<Pixels>>>,
     row_offsets: Vec<Pixels>,
     monitoring: bool,
@@ -399,8 +439,8 @@ struct ClipboardView {
     legacy_migration_pending: bool,
     legacy_migration_error: Option<String>,
     settings_window: Option<AnyWindowHandle>,
-    todo_toast: Option<WindowHandle<todo_toast::TodoToastWindow>>,
-    history_menu_window: Option<AnyWindowHandle>,
+    pending_history_menu: Option<menu_window::PendingMenu>,
+    history_menu_window: Option<WindowHandle<menu_window::HistoryMenuWindow>>,
     settings_window_opening: bool,
     theme: ThemePreference,
     theme_pending: bool,
@@ -439,6 +479,7 @@ struct ClipboardView {
     auto_reset_state: PendingPref<bool>,
     search_auto_focus: PendingPref<bool>,
     search_auto_clear: PendingPref<bool>,
+    panel_keyboard_capture: PendingPref<bool>,
     paste_close_window: PendingPref<bool>,
     paste_key: PendingPref<PasteKeyPreference>,
     paste_delivery_mode: PendingPref<PasteDeliveryMode>,
@@ -471,7 +512,7 @@ struct ClipboardView {
     reorder_pending: bool,
     drop_target: Option<DropTarget>,
     drag_motion: DragMotionState,
-    reorder_before: Option<Vec<i64>>,
+    reorder_before: HashMap<i64, f32>,
     reorder_offsets: HashMap<i64, f32>,
     feedback_revision: usize,
     copy_flash: Option<copy_flash::CopyFlash>,
@@ -481,7 +522,7 @@ struct ClipboardView {
     external_drag: Option<external_drag::CardDragSession>,
     drag_preview_window: Option<WindowHandle<external_drag::DragPreview>>,
     drag_preparation: Option<external_drag::DragPreparation>,
-    drag_snapshot: Option<(Vec<DbClipboardItem>, i64, u64)>,
+    drag_snapshots: history_events::DeferredSnapshots,
     drag_deleted_ids: HashSet<i64>,
     drag_viewport: Rc<Cell<Option<Bounds<Pixels>>>>,
     favorite_drop: Rc<FavoriteDropZone>,
@@ -506,13 +547,15 @@ struct ClipboardView {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsPage {
     General,
+    Shortcuts,
     Display,
     Todos,
     Theme,
     Data,
+    WebDav,
+    Translation,
     AppFilter,
     Audio,
-    Shortcuts,
     About,
 }
 
@@ -524,6 +567,8 @@ enum ShortcutTarget {
     Sequence,
     /// 多选切换快捷键。
     BatchMode,
+    /// 划词翻译快捷键；只写入翻译设置草稿，随「保存翻译设置」提交。
+    Translation,
 }
 
 struct SettingsWindowView {
@@ -532,6 +577,8 @@ struct SettingsWindowView {
     _owner_release_subscription: Subscription,
     language: LanguagePreference,
     page: SettingsPage,
+    webdav: settings_webdav::WebDavForm,
+    translation: settings_translation::TranslationForm,
     shortcut_input: Option<Entity<InputState>>,
     shortcut_editing: Option<ShortcutTarget>,
     shortcut_capture_focus: FocusHandle,

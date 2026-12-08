@@ -2,10 +2,13 @@ use super::{
     DragPointerState, ExternalDragOptions, ExternalDragOutcome, contains, foreground_changed,
     move_drag_preview, poll_drag_pointer,
 };
+use parking_lot::Mutex;
 use std::{
-    cell::Cell,
     panic::{AssertUnwindSafe, catch_unwind},
-    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use windows::{
     Win32::{
@@ -22,12 +25,14 @@ use windows::{
 
 #[implement(IDropSource)]
 pub(super) struct DragSource {
-    pub foreground: HWND,
+    // Window-handle bits. `HWND` is `*mut c_void` in windows 0.101 and is not
+    // `Send`, but `#[implement]` requires `Send + Sync`.
+    pub foreground: isize,
     pub rect: RECT,
-    pub has_left: Cell<bool>,
-    pub returned: Rc<Cell<Option<ExternalDragOutcome>>>,
-    pub failed: Rc<Cell<bool>>,
-    pub last_preview_position: Cell<Option<(i32, i32)>>,
+    pub has_left: AtomicBool,
+    pub returned: Arc<Mutex<Option<ExternalDragOutcome>>>,
+    pub failed: Arc<AtomicBool>,
+    pub last_preview_position: Mutex<Option<(i32, i32)>>,
     pub options: ExternalDragOptions,
 }
 
@@ -40,37 +45,38 @@ impl DragSource {
                     pointer.x.saturating_sub(self.options.preview_offset.0),
                     pointer.y.saturating_sub(self.options.preview_offset.1),
                 );
-                if self.last_preview_position.get() != Some(position) {
+                let mut last = self.last_preview_position.lock();
+                if *last != Some(position) {
                     move_drag_preview(hwnd, position.0, position.1)?;
-                    self.last_preview_position.set(Some(position));
+                    *last = Some(position);
                 }
             }
             anyhow::Ok(())
         }));
         let ok = matches!(result, Ok(Ok(())));
         if !ok {
-            self.failed.set(true);
+            self.failed.store(true, Ordering::Relaxed);
         }
         ok
     }
 
     pub(super) fn continue_at(&self, escape: bool, pointer: DragPointerState) -> HRESULT {
-        if escape || self.failed.get() {
+        if escape || self.failed.load(Ordering::Relaxed) {
             return DRAGDROP_S_CANCEL;
         }
         let inside = contains(self.rect, pointer);
         // Re-entry wins over release: never drop into the source window even
         // when release and the final move arrive in the same OLE iteration.
-        if inside && (self.has_left.get() || !pointer.left_button_down) {
-            self.returned.set(Some(if pointer.left_button_down {
+        if inside && (self.has_left.load(Ordering::Relaxed) || !pointer.left_button_down) {
+            *self.returned.lock() = Some(if pointer.left_button_down {
                 ExternalDragOutcome::ReturnedToSource
             } else {
                 ExternalDragOutcome::ReleasedInSource
-            }));
+            });
             return DRAGDROP_S_CANCEL;
         }
         if !inside {
-            self.has_left.set(true);
+            self.has_left.store(true, Ordering::Relaxed);
         }
         if !pointer.left_button_down {
             return DRAGDROP_S_DROP;
@@ -81,11 +87,14 @@ impl DragSource {
 
 impl IDropSource_Impl for DragSource_Impl {
     fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
-        if escape.as_bool() || self.failed.get() || foreground_changed(self.foreground) {
+        if escape.as_bool()
+            || self.failed.load(Ordering::Relaxed)
+            || foreground_changed(HWND(self.foreground as *mut _))
+        {
             return DRAGDROP_S_CANCEL;
         }
         let Ok(mut pointer) = poll_drag_pointer() else {
-            self.failed.set(true);
+            self.failed.store(true, Ordering::Relaxed);
             return DRAGDROP_S_CANCEL;
         };
         pointer.left_button_down = keys.0 & MK_LBUTTON.0 != 0;

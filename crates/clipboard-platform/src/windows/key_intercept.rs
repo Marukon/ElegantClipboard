@@ -1,194 +1,281 @@
-//! Low-level keyboard hook that forwards navigation keys to the history window
-//! while it is shown without activation, so the paste target keeps focus.
-pub use crate::key_intercept_types::{InterceptedKey, InterceptedText};
-use crate::key_intercept_types::{NAVIGATION_KEYS, control_shortcut};
+//! Keyboard forwarding is scoped to the current history panel session.
+
+#[path = "key_intercept/routing.rs"]
+mod routing;
+
+use crate::hotkey::{Hotkey, HotkeyBinding, PasteHotkeys};
 use anyhow::{Context, Result, anyhow};
 use async_channel::Sender;
+use routing::{KeyRoute, modifiers, panel_input, route_key};
 use std::{
     cell::RefCell,
-    collections::HashSet,
-    sync::{Mutex, mpsc},
+    sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-    System::Threading::{GetCurrentProcessId, GetCurrentThreadId},
+    System::{SystemInformation::GetTickCount, Threading::GetCurrentThreadId},
     UI::{
-        Input::KeyboardAndMouse::{
-            GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-            KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_CHAR, MapVirtualKeyW, SendInput,
-            VIRTUAL_KEY, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
-            VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE,
-            VK_UP,
-        },
+        Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
+        Input::KeyboardAndMouse::VIRTUAL_KEY,
         WindowsAndMessaging::{
-            CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HC_ACTION,
-            IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG, PM_NOREMOVE,
-            PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
-            WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
+            CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow,
+            GetMessageW, GetWindowThreadProcessId, HC_ACTION, IsIconic, IsWindowVisible,
+            KBDLLHOOKSTRUCT, LLKHF_LOWER_IL_INJECTED, MSG, PM_NOREMOVE, PeekMessageW,
+            PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+            WINEVENT_OUTOFCONTEXT, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
         },
     },
 };
 
-/// Virtual keys in `NAVIGATION_KEYS` order.
-const NAVIGATION_VKS: [VIRTUAL_KEY; 11] = [
-    VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_HOME, VK_END, VK_PRIOR, VK_NEXT, VK_RETURN, VK_DELETE,
-    VK_ESCAPE,
-];
+type Target = (isize, u32);
+const MAX_QUEUED_INPUTS: usize = 32;
+
+pub enum PanelInputEvent {
+    Input {
+        session: u64,
+        input: PanelInput,
+        is_held: bool,
+        search_only: bool,
+    },
+    Dismiss(u64),
+}
+
+pub enum PanelInput {
+    Shortcut {
+        key: String,
+        control: bool,
+        shift: bool,
+    },
+    Text {
+        text: String,
+        unmodified_space: bool,
+    },
+}
+
+pub use crate::key_intercept_types::PanelKeyboardScope;
+
+#[derive(Clone, Copy, Default)]
+enum Focus {
+    #[default]
+    Off,
+    Passive(Target),
+    Focused,
+    Returning(Target),
+    Left,
+}
+
+#[derive(Default)]
+struct Session {
+    id: u64,
+    started: u32,
+    focus: Focus,
+    keyboard_scope: PanelKeyboardScope,
+    global_hotkeys: Vec<HotkeyBinding>,
+}
+
+impl Session {
+    fn observe(&mut self, target: Target, panel: isize, own_pid: u32) -> bool {
+        let ours = target.1 == own_pid;
+        self.focus = match self.focus {
+            Focus::Off | Focus::Left => return false,
+            Focus::Passive(origin) if target == origin => return false,
+            Focus::Passive(_) if target.0 == panel && ours => Focus::Focused,
+            // Satellite menus and editors may activate and naturally return to
+            // the origin without ever giving keyboard focus to the panel.
+            Focus::Passive(_) | Focus::Focused | Focus::Returning(_) if ours => return false,
+            Focus::Returning(origin) if target == origin => Focus::Passive(origin),
+            _ => Focus::Left,
+        };
+        matches!(self.focus, Focus::Left)
+    }
+
+    fn forwarding_thread(&self, panel: isize) -> Option<u32> {
+        let Focus::Passive((origin, pid)) = self.focus else {
+            return None;
+        };
+        let foreground = unsafe { GetForegroundWindow() };
+        let panel = HWND(panel as *mut _);
+        // WinEvents can lag. Check the live foreground before routing each key.
+        if foreground.0 as isize != origin
+            || !unsafe { IsWindowVisible(panel).as_bool() && !IsIconic(panel).as_bool() }
+        {
+            return None;
+        }
+        let mut current_pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(foreground, Some(&mut current_pid)) };
+        (thread != 0 && current_pid == pid).then_some(thread)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum KeyPress {
+    #[default]
+    Released,
+    PassedThrough,
+    Captured(u64),
+}
+
+impl KeyPress {
+    // Repeats and release belong to the side that received the first key-down.
+    fn press(&mut self, session: u64, capture: impl FnOnce(bool) -> bool) -> bool {
+        match *self {
+            Self::Released => {
+                let swallowed = capture(false);
+                *self = if swallowed {
+                    Self::Captured(session)
+                } else {
+                    Self::PassedThrough
+                };
+                swallowed
+            }
+            Self::PassedThrough => false,
+            Self::Captured(owner) => {
+                if owner == session {
+                    capture(true);
+                }
+                true
+            }
+        }
+    }
+
+    fn release(&mut self) -> bool {
+        matches!(std::mem::take(self), Self::Captured(_))
+    }
+}
 
 struct HookTarget {
-    sender: Sender<InterceptedKey>,
+    sender: Sender<PanelInputEvent>,
     hwnd: isize,
-    swallowed: HashSet<u32>,
+    own_pid: u32,
+    session: Arc<Mutex<Session>>,
+    keys: [KeyPress; 256],
+}
+
+impl HookTarget {
+    fn intercept(&mut self, info: &KBDLLHOOKSTRUCT, pressed: bool) -> bool {
+        let Some(key) = self.keys.get_mut(info.vkCode as usize) else {
+            return false;
+        };
+        if !pressed {
+            return key.release();
+        }
+        let session = self
+            .session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        key.press(session.id, |is_held| {
+            let Some(thread) = session.forwarding_thread(self.hwnd) else {
+                return false;
+            };
+            let vk = VIRTUAL_KEY(info.vkCode as u16);
+            let modifiers = modifiers();
+            let route = route_key(
+                session.keyboard_scope,
+                vk,
+                modifiers,
+                &session.global_hotkeys,
+            );
+            if route == KeyRoute::PassThrough {
+                return false;
+            }
+            let queue_has_space = self.sender.len() < MAX_QUEUED_INPUTS;
+            let input = if queue_has_space || route == KeyRoute::SearchText {
+                panel_input(route, vk, info.scanCode, thread, modifiers)
+            } else {
+                None
+            };
+            if route == KeyRoute::SearchText && input.is_none() {
+                return false;
+            }
+            if queue_has_space && let Some(input) = input {
+                let _ = self.sender.try_send(PanelInputEvent::Input {
+                    session: session.id,
+                    input,
+                    is_held,
+                    search_only: matches!(route, KeyRoute::SearchEdit | KeyRoute::SearchText),
+                });
+            }
+            // A full queue or an unbound key must not leak through to the original editor.
+            true
+        })
+    }
 }
 
 thread_local! {
     static HOOK_TARGET: RefCell<Option<HookTarget>> = const { RefCell::new(None) };
 }
 
-/// Text keys swallowed before the window took focus, replayed in order.
-static PENDING_TEXT: Mutex<Vec<(u16, u16, bool)>> = Mutex::new(Vec::new());
-
-fn key_down(key: VIRTUAL_KEY) -> bool {
-    (unsafe { GetAsyncKeyState(i32::from(key.0)) }) < 0
-}
-
-fn foreground_is_ours() -> bool {
-    let mut process_id = 0;
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut process_id)) };
-    process_id == unsafe { GetCurrentProcessId() }
-}
-
-fn classify(info: &KBDLLHOOKSTRUCT) -> Option<InterceptedKey> {
-    if key_down(VK_MENU) || key_down(VK_LWIN) || key_down(VK_RWIN) {
+fn window_target(hwnd: HWND) -> Option<Target> {
+    if hwnd.0.is_null() {
         return None;
     }
-    let vk = info.vkCode;
-    let control = key_down(VK_CONTROL);
-    let shift = key_down(VK_SHIFT);
-    if let Some(index) = NAVIGATION_VKS.iter().position(|key| u32::from(key.0) == vk) {
-        return Some(InterceptedKey::Shortcut {
-            key: NAVIGATION_KEYS[index],
-            control,
-            shift,
-        });
-    }
-    let character = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) } & 0x7fff;
-    if control {
-        let key = char::from_u32(character).and_then(control_shortcut)?;
-        return Some(InterceptedKey::Shortcut {
-            key,
-            control,
-            shift,
-        });
-    }
-    (character >= 0x20).then_some(InterceptedKey::Text(InterceptedText {
-        keycode: vk as u16,
-        scan_code: info.scanCode as u16,
-        extended: info.flags.0 & LLKHF_EXTENDED.0 != 0,
-        unmodified_space: vk == u32::from(VK_SPACE.0) && !shift,
-        is_held: false,
-    }))
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    (pid != 0).then_some((hwnd.0 as isize, pid))
+}
+
+unsafe extern "system" fn foreground_changed(
+    _: HWINEVENTHOOK,
+    _: u32,
+    hwnd: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    when: u32,
+) {
+    HOOK_TARGET.with(|slot| {
+        let target = slot.borrow();
+        let Some(target) = target.as_ref() else {
+            return;
+        };
+        let mut session = target.session.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(session.focus, Focus::Off | Focus::Left) {
+            return;
+        }
+        // A queued switch from a previous invocation cannot close a new one.
+        let now = unsafe { GetTickCount() };
+        if now.wrapping_sub(when) <= now.wrapping_sub(session.started)
+            && let Some(current) = window_target(hwnd)
+            && session.observe(current, target.hwnd, target.own_pid)
+        {
+            let _ = target.sender.try_send(PanelInputEvent::Dismiss(session.id));
+        }
+    });
 }
 
 unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
-    let mut swallow = false;
     if code == HC_ACTION as i32 {
-        let info = unsafe { *(data.0 as *const KBDLLHOOKSTRUCT) };
+        // SAFETY: WH_KEYBOARD_LL supplies this structure for the duration of HC_ACTION.
+        let info = unsafe { &*(data.0 as *const KBDLLHOOKSTRUCT) };
         let pressed = matches!(message.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-        if info.flags.0 & LLKHF_INJECTED.0 == 0 {
-            HOOK_TARGET.with(|target| {
-                let mut target = target.borrow_mut();
-                let Some(target) = target.as_mut() else {
-                    return;
-                };
-                if !pressed {
-                    swallow = target.swallowed.remove(&info.vkCode);
-                    return;
-                }
-                if !unsafe { IsWindowVisible(HWND(target.hwnd as *mut _)) }.as_bool()
-                    || foreground_is_ours()
-                {
-                    return;
-                }
-                // Never block the hook on the UI; classification reads async key state only.
-                let Some(mut key) = classify(&info) else {
-                    return;
-                };
-                let is_held = !target.swallowed.insert(info.vkCode);
-                if let InterceptedKey::Text(text) = &mut key {
-                    text.is_held = is_held;
-                }
-                let _ = target.sender.try_send(key);
-                swallow = true;
-            });
+        if info.flags.0 & LLKHF_LOWER_IL_INJECTED.0 == 0
+            && HOOK_TARGET.with(|slot| {
+                slot.borrow_mut()
+                    .as_mut()
+                    .is_some_and(|target| target.intercept(info, pressed))
+            })
+        {
+            return LRESULT(1);
         }
     }
-    if swallow {
-        LRESULT(1)
-    } else {
-        unsafe { CallNextHookEx(None, code, message, data) }
-    }
-}
-
-impl InterceptedText {
-    /// Queue the key for native text input rather than handling it as an application shortcut.
-    pub fn queue_for_replay(self) {
-        PENDING_TEXT
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push((self.keycode, self.scan_code, self.extended));
-    }
-}
-
-/// Replay swallowed text keys after the history window has taken focus.
-pub fn replay_pending_text() -> Result<()> {
-    let keys = std::mem::take(&mut *PENDING_TEXT.lock().unwrap_or_else(|e| e.into_inner()));
-    let inputs: Vec<INPUT> = keys
-        .into_iter()
-        .flat_map(|(vk, scan, extended)| {
-            let flags = if extended {
-                KEYEVENTF_EXTENDEDKEY
-            } else {
-                KEYBD_EVENT_FLAGS(0)
-            };
-            [flags, flags | KEYEVENTF_KEYUP].map(|key_flags| INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(vk),
-                        wScan: scan,
-                        dwFlags: key_flags,
-                        ..Default::default()
-                    },
-                },
-            })
-        })
-        .collect();
-    if inputs.is_empty() {
-        return Ok(());
-    }
-    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-    anyhow::ensure!(sent as usize == inputs.len(), "无法转发已输入的按键");
-    Ok(())
-}
-
-/// Drop swallowed text keys when the window could not take focus.
-pub fn discard_pending_text() {
-    PENDING_TEXT
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clear();
+    unsafe { CallNextHookEx(None, code, message, data) }
 }
 
 pub struct KeyInterceptor {
+    events: Sender<PanelInputEvent>,
+    session: Arc<Mutex<Session>>,
+    hwnd: isize,
     thread_id: u32,
     worker: Option<JoinHandle<()>>,
 }
 
 impl KeyInterceptor {
-    pub fn start(events: Sender<InterceptedKey>, window_handle: isize) -> Result<Self> {
-        let (ready, receiver) = mpsc::sync_channel(1);
+    pub fn start(events: Sender<PanelInputEvent>, window_handle: isize) -> Result<Self> {
+        let session = Arc::new(Mutex::new(Session::default()));
+        let hook_session = session.clone();
+        let sender = events.clone();
+        let (ready, receiver) = mpsc::sync_channel::<Result<u32>>(1);
         let worker = thread::Builder::new()
             .name("key-intercept".into())
             .spawn(move || {
@@ -199,28 +286,55 @@ impl KeyInterceptor {
                 let thread_id = unsafe { GetCurrentThreadId() };
                 HOOK_TARGET.with(|slot| {
                     *slot.borrow_mut() = Some(HookTarget {
-                        sender: events,
+                        sender,
                         hwnd: window_handle,
-                        swallowed: HashSet::new(),
+                        own_pid: std::process::id(),
+                        session: hook_session,
+                        keys: [KeyPress::Released; 256],
                     });
                 });
+                let foreground_hook = unsafe {
+                    SetWinEventHook(
+                        EVENT_SYSTEM_FOREGROUND,
+                        EVENT_SYSTEM_FOREGROUND,
+                        None,
+                        Some(foreground_changed),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT,
+                    )
+                };
+                if foreground_hook.0.is_null() {
+                    let error = windows::core::Error::from_thread();
+                    let _ = ready.send(Err(error).context("无法监听前台窗口切换"));
+                    return;
+                }
                 let hook =
                     unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), None, 0) };
-                let Ok(hook) = hook else {
-                    HOOK_TARGET.with(|slot| *slot.borrow_mut() = None);
-                    let _ = ready.send(hook.map(|_| thread_id));
-                    return;
+                let hook = match hook {
+                    Ok(hook) => hook,
+                    Err(error) => {
+                        let _ = unsafe { UnhookWinEvent(foreground_hook) };
+                        let _ = ready.send(Err(error.into()));
+                        return;
+                    }
                 };
                 let _ = ready.send(Ok(thread_id));
-                while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {}
+                while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
+                    let _ = unsafe { DispatchMessageW(&message) };
+                }
                 unsafe {
                     let _ = UnhookWindowsHookEx(hook);
+                    let _ = UnhookWinEvent(foreground_hook);
                 }
                 HOOK_TARGET.with(|slot| *slot.borrow_mut() = None);
             })
             .context("无法启动键盘转发线程")?;
         match receiver.recv().context("键盘转发线程未响应")? {
             Ok(thread_id) => Ok(Self {
+                events,
+                session,
+                hwnd: window_handle,
                 thread_id,
                 worker: Some(worker),
             }),
@@ -228,6 +342,81 @@ impl KeyInterceptor {
                 let _ = worker.join();
                 Err(anyhow!("键盘转发注册失败：{error}"))
             }
+        }
+    }
+
+    pub fn begin_session(
+        &self,
+        origin: Option<Target>,
+        capture_keyboard: bool,
+        main: Option<&Hotkey>,
+        paste: Option<&PasteHotkeys>,
+    ) {
+        let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        session.id = session.id.wrapping_add(1);
+        session.started = unsafe { GetTickCount() };
+        session.keyboard_scope = if capture_keyboard {
+            PanelKeyboardScope::Full
+        } else {
+            PanelKeyboardScope::Navigation
+        };
+        session.global_hotkeys.clear();
+        if let Some(main) = main {
+            session.global_hotkeys.push(main.binding);
+        }
+        if let Some(paste) = paste {
+            session.global_hotkeys.extend_from_slice(&paste.bindings);
+        }
+        let own_pid = std::process::id();
+        session.focus = match origin {
+            Some((hwnd, _)) if hwnd == self.hwnd => Focus::Focused,
+            Some(target) if target.1 != own_pid => Focus::Passive(target),
+            _ => Focus::Off,
+        };
+        if let Some(current) = window_target(unsafe { GetForegroundWindow() })
+            && session.observe(current, self.hwnd, own_pid)
+        {
+            let _ = self.events.try_send(PanelInputEvent::Dismiss(session.id));
+        }
+    }
+
+    pub fn end_session(&self) {
+        self.session.lock().unwrap_or_else(|e| e.into_inner()).focus = Focus::Off;
+    }
+
+    pub fn set_keyboard_scope(&self, scope: PanelKeyboardScope) {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keyboard_scope = scope;
+    }
+
+    pub fn accepts_input(&self, id: u64) -> bool {
+        let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        session.id == id && session.forwarding_thread(self.hwnd).is_some()
+    }
+
+    pub fn has_left(&self, id: u64) -> bool {
+        let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        session.id == id && matches!(session.focus, Focus::Left)
+    }
+
+    pub fn expect_paste_return(&self, target: Target) {
+        let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let current = window_target(unsafe { GetForegroundWindow() });
+        if (matches!(session.focus, Focus::Focused)
+            && current.is_some_and(|(_, pid)| pid == std::process::id()))
+            || (matches!(session.focus, Focus::Passive(_))
+                && current.is_some_and(|(hwnd, _)| hwnd == self.hwnd))
+        {
+            session.focus = Focus::Returning(target);
+        }
+    }
+
+    pub fn cancel_paste_return(&self) {
+        let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(session.focus, Focus::Returning(_)) {
+            session.focus = Focus::Focused;
         }
     }
 }
@@ -240,5 +429,63 @@ impl Drop for KeyInterceptor {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Focus, KeyPress, Session};
+
+    const ORIGIN: (isize, u32) = (10, 2);
+    const PANEL: (isize, u32) = (20, 3);
+
+    #[test]
+    fn a_key_passed_to_the_original_app_stays_there_when_search_gains_focus() {
+        let mut key = KeyPress::Released;
+        assert!(!key.press(1, |_| false));
+        assert!(!key.press(1, |_| panic!("passed-through repeat reached the panel")));
+        assert!(!key.release());
+        assert!(key.press(1, |is_held| !is_held));
+    }
+
+    #[test]
+    fn a_captured_key_cannot_repeat_into_a_new_panel_session() {
+        let mut key = KeyPress::Released;
+        assert!(key.press(1, |_| true));
+        // The new session still swallows the repeat, but never dispatches it.
+        assert!(key.press(2, |_| panic!("stale repeat reached the new session")));
+        assert!(key.release());
+        assert!(key.press(2, |is_held| !is_held));
+    }
+
+    #[test]
+    fn switching_to_another_window_of_the_same_app_ends_the_session() {
+        let mut session = Session {
+            focus: Focus::Passive(ORIGIN),
+            ..Default::default()
+        };
+        assert!(session.observe((11, ORIGIN.1), PANEL.0, PANEL.1));
+        assert!(!session.observe(ORIGIN, PANEL.0, PANEL.1));
+        assert!(matches!(session.focus, Focus::Left));
+    }
+
+    #[test]
+    fn switching_back_from_focused_search_dismisses_the_panel() {
+        let mut session = Session {
+            focus: Focus::Passive(ORIGIN),
+            ..Default::default()
+        };
+        assert!(!session.observe(PANEL, PANEL.0, PANEL.1));
+        assert!(session.observe(ORIGIN, PANEL.0, PANEL.1));
+    }
+
+    #[test]
+    fn intentional_paste_return_keeps_the_panel_until_leaving_the_origin() {
+        let mut session = Session {
+            focus: Focus::Returning(ORIGIN),
+            ..Default::default()
+        };
+        assert!(!session.observe(ORIGIN, PANEL.0, PANEL.1));
+        assert!(session.observe((30, 4), PANEL.0, PANEL.1));
     }
 }

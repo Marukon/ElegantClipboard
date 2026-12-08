@@ -11,7 +11,7 @@ mod hover_preview;
 mod snapshot;
 mod types;
 mod window_effect;
-pub(crate) use backup::prune_non_gpui_settings;
+pub(crate) use backup::{WEBDAV_KEYS, prune_non_gpui_settings};
 pub use capture_formats::CaptureFormatPreference;
 pub use hover_preview::*;
 pub use snapshot::PreferenceSnapshot;
@@ -24,6 +24,7 @@ const CORNER_RADIUS_KEY: &str = "gpui_corner_radius";
 const CARD_CORNER_KEY: &str = "gpui_card_corner";
 const LANGUAGE_KEY: &str = "gpui_language";
 const HOTKEY_KEY: &str = "gpui_hotkey";
+const PANEL_KEYBOARD_CAPTURE_KEY: &str = "gpui_panel_keyboard_capture";
 const CAPTURE_PAUSED_KEY: &str = "gpui_capture_paused";
 const WINDOW_SIZE_KEY: &str = "gpui_window_size";
 const PERSIST_WINDOW_SIZE_KEY: &str = "gpui_persist_window_size";
@@ -242,6 +243,14 @@ impl Preferences {
 
     pub fn set_search_auto_clear(&self, enabled: bool) -> Result<()> {
         self.set_bool_pref(SEARCH_AUTO_CLEAR_KEY, enabled)
+    }
+
+    pub fn panel_keyboard_capture(&self) -> Result<bool> {
+        self.bool_pref(PANEL_KEYBOARD_CAPTURE_KEY, true)
+    }
+
+    pub fn set_panel_keyboard_capture(&self, enabled: bool) -> Result<()> {
+        self.set_bool_pref(PANEL_KEYBOARD_CAPTURE_KEY, enabled)
     }
 
     pub fn paste_close_window(&self) -> Result<bool> {

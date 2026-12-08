@@ -260,7 +260,6 @@ pub struct TodoPreference {
     pub show_created: bool,
     pub show_edited: bool,
     pub show_completed: bool,
-    pub toast: bool,
 }
 
 impl Default for TodoPreference {
@@ -271,7 +270,6 @@ impl Default for TodoPreference {
             show_created: true,
             show_edited: true,
             show_completed: true,
-            toast: false,
         }
     }
 }
@@ -302,6 +300,14 @@ pub enum SourceAppDisplay {
     Both,
     Name,
     Icon,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinMarkerStyle {
+    #[default]
+    Swallowtail,
+    FoldedCorner,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,6 +347,7 @@ pub struct DisplayPreference {
     pub category_tabs: CategoryTabVisibility,
     pub card_density: CardDensity,
     pub card_max_lines: u8,
+    pub pin_marker_style: PinMarkerStyle,
     pub show_time: bool,
     pub time_format: TimeFormat,
     pub show_char_count: bool,
@@ -356,6 +363,7 @@ impl Default for DisplayPreference {
             category_tabs: CategoryTabVisibility::default(),
             card_density: CardDensity::Standard,
             card_max_lines: 2,
+            pin_marker_style: PinMarkerStyle::default(),
             show_time: true,
             time_format: TimeFormat::Absolute,
             show_char_count: true,

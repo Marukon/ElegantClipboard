@@ -13,6 +13,9 @@ impl ClipboardView {
     ) -> Self {
         #[cfg(target_os = "linux")]
         Self::watch_native_listeners(cx);
+        cx.set_global(todo_asset_images::TodoAssetRoot(
+            service.data_dir.as_path().into(),
+        ));
         let language = service.initial_preferences.language;
         let window_position = service.initial_preferences.window_position;
         let hover_preference = service.initial_preferences.hover_preview;
@@ -52,10 +55,21 @@ impl ClipboardView {
         // second press while the first press is still waking the window.
         let (hotkey_sender, hotkey_receiver) = async_channel::unbounded();
         let hotkey_choice = service.initial_preferences.hotkey.clone();
-        let hotkey = if hotkey_choice == HotkeyPreference::Disabled {
+        #[cfg(windows)]
+        let win_v_replacement = clipboard_platform::win_v::is_replaced()
+            .inspect_err(|error| tracing::warn!(%error, "Could not read Win+V replacement"))
+            .unwrap_or(false);
+        let active_hotkey = &hotkey_choice;
+        #[cfg(windows)]
+        let active_hotkey = if win_v_replacement {
+            clipboard_platform::win_v::shortcut()
+        } else {
+            active_hotkey
+        };
+        let hotkey = if *active_hotkey == HotkeyPreference::Disabled {
             Ok(None)
         } else {
-            Hotkey::start(&hotkey_choice, hotkey_sender.clone()).map(Some)
+            Hotkey::start(active_hotkey, hotkey_sender.clone()).map(Some)
         };
         let hotkey_events = cx.spawn_in(window, async move |view, cx| {
             while let Ok(target) = hotkey_receiver.recv().await {
@@ -142,10 +156,21 @@ impl ClipboardView {
         let outside_click_events = Self::outside_click_events(outside_click_receiver, window, cx);
         #[cfg(not(target_os = "macos"))]
         let (key_interceptor, key_intercept_events) = {
+            #[cfg(windows)]
+            let (sender, receiver) = async_channel::unbounded();
+            #[cfg(target_os = "linux")]
             let (sender, receiver) = async_channel::bounded(32);
             let interceptor = if tray.is_ok() {
                 native_window::window_id(window).and_then(|handle| {
-                    KeyInterceptor::start(sender, handle)
+                    #[cfg(target_os = "linux")]
+                    let started = KeyInterceptor::start(
+                        sender,
+                        handle,
+                        service.initial_preferences.panel_keyboard_capture,
+                    );
+                    #[cfg(windows)]
+                    let started = KeyInterceptor::start(sender, handle);
+                    started
                         .inspect_err(|error| tracing::warn!(%error, "Key forwarding unavailable"))
                         .ok()
                 })
@@ -201,6 +226,7 @@ impl ClipboardView {
         let auto_reset_state = service.initial_preferences.auto_reset_state;
         let search_auto_focus = service.initial_preferences.search_auto_focus;
         let search_auto_clear = service.initial_preferences.search_auto_clear;
+        let panel_keyboard_capture = service.initial_preferences.panel_keyboard_capture;
         let (paste_close_window, paste_key, paste_move_to_top, paste_delivery_mode) = (
             service.initial_preferences.paste_close_window,
             service.initial_preferences.paste_key,
@@ -232,6 +258,9 @@ impl ClipboardView {
         if show_legacy_migration || !startup.hidden || tray.is_err() {
             cx.defer_in(window, |this, window, cx| this.show_window(window, cx));
         }
+        cx.defer_in(window, |this, _, cx| {
+            let _ = this.send(Command::ListTodoDeskNotes, cx);
+        });
         #[cfg(windows)]
         if let Some(hwnd) = native_window::window_id(window)
             && let Err(error) = crate::native::preview::hide_from_taskbar(hwnd)
@@ -284,7 +313,7 @@ impl ClipboardView {
         // legacy_migration_status 已在上方计算，供字段初始化与焦点使用。
         if show_legacy_migration || (startup.show_onboarding && !onboarding_completed) {
             window.focus(&list_focus, cx);
-        } else if search_auto_focus && (!startup.hidden || tray.is_err()) {
+        } else if !cfg!(windows) && search_auto_focus && (!startup.hidden || tray.is_err()) {
             search.update(cx, |input, cx| input.focus(window, cx));
         } else {
             window.focus(&list_focus, cx);
@@ -298,14 +327,26 @@ impl ClipboardView {
         let list_owner = cx.entity();
         let list_surface = cx.new(|cx| list_surface::ListSurface::new(&list_owner, cx));
         let list_chrome = cx.new(|cx| list_surface::ListChrome::new(&list_owner, cx));
+        let webdav = webdav_events::WebDavState::new(
+            service.initial_webdav.clone(),
+            service.initial_webdav_last_sync.clone(),
+        );
+        let translation =
+            translation_events::TranslationUi::new(service.initial_translation.clone(), window, cx);
         Self {
             service,
+            webdav,
+            translation,
             main_window,
             _tray: tray.ok(),
             tray_sender,
             tray_enabled,
             _tray_events: tray_events,
             hotkey: hotkey.ok().flatten(),
+            #[cfg(windows)]
+            win_v_replacement,
+            #[cfg(windows)]
+            win_v_change: None,
             hotkey_sender,
             _hotkey_events: hotkey_events,
             paste_hotkeys: paste_hotkeys.ok().flatten().map(|(hotkeys, _)| hotkeys),
@@ -316,10 +357,9 @@ impl ClipboardView {
             _outside_click_monitor: outside_click_monitor.ok().flatten(),
             _outside_click_events: outside_click_events,
             #[cfg(not(target_os = "macos"))]
-            _key_interceptor: key_interceptor,
+            key_interceptor,
             #[cfg(not(target_os = "macos"))]
             _key_intercept_events: key_intercept_events,
-            typing_activation: None,
             exiting,
             history: HistoryState::default(),
             file_card_info: HashMap::new(),
@@ -330,9 +370,11 @@ impl ClipboardView {
             selected_todo: None,
             todos: Vec::new(),
             todos_pending: false,
+            todo_revision: 0,
+            memo_preview: None,
             todo_draft: None,
+            todo_details_dirty: false,
             todo_edit_saving: false,
-            todo_notice: None,
             todo_layout: Rc::new(RefCell::new(todo_layout::TodoListLayout::default())),
             list_surface,
             list_chrome,
@@ -342,6 +384,7 @@ impl ClipboardView {
             todo_scroll: VirtualListScrollHandle::new(),
             todo_reorder_pending: false,
             todo_drop_target: None,
+            todo_desk: todo_desk::TodoDesk::default(),
             group_name_input: cx.new(|cx| {
                 InputState::new(window, cx).placeholder(tr(language, "分组名称", "Group name"))
             }),
@@ -367,6 +410,7 @@ impl ClipboardView {
             located_matches: HashSet::new(),
             editor: PreviewState::default(),
             editor_window: None,
+            editor_main_level: None,
             editor_input: None,
             editor_discard_open: false,
             note_input: cx.new(|cx| {
@@ -389,6 +433,8 @@ impl ClipboardView {
             #[cfg(windows)]
             initial_window_bounds: None,
             thumbnails: thumbnail_cache::ThumbnailCache::default(),
+            pending_pages: std::collections::HashSet::new(),
+            paging_generation: u64::MAX,
             thumbnail_scale: window.scale_factor(),
             _thumbnail_maintenance: Self::maintain_thumbnails(cx),
             hover_preview: PreviewState::default(),
@@ -399,9 +445,14 @@ impl ClipboardView {
             hover_preference: PendingPref::new(hover_preference),
             save_as_pending: None,
             list_focus,
+            keyboard_row_actions: false,
             scroll: VirtualListScrollHandle::new(),
+            list_smooth_scroll: smooth_scroll::SmoothScroll::default(),
             scroll_to_top_task: None,
+            scroll_to_top_generation: None,
             scroll_top_position: history_scroll_top::ScrollTopPosition::default(),
+            history_search: SharedString::default(),
+            row_search: SharedString::default(),
             row_sizes: Rc::new(Vec::new()),
             row_offsets: vec![px(0.)],
             monitoring: startup.monitoring,
@@ -419,7 +470,7 @@ impl ClipboardView {
             legacy_migration_pending: false,
             legacy_migration_error: None,
             settings_window: None,
-            todo_toast: None,
+            pending_history_menu: None,
             history_menu_window: None,
             settings_window_opening: false,
             theme,
@@ -458,6 +509,7 @@ impl ClipboardView {
             auto_reset_state: PendingPref::new(auto_reset_state),
             search_auto_focus: PendingPref::new(search_auto_focus),
             search_auto_clear: PendingPref::new(search_auto_clear),
+            panel_keyboard_capture: PendingPref::new(panel_keyboard_capture),
             paste_close_window: PendingPref::new(paste_close_window),
             paste_key: PendingPref::new(paste_key),
             paste_delivery_mode: PendingPref::new(paste_delivery_mode),
@@ -489,7 +541,7 @@ impl ClipboardView {
             reorder_pending: false,
             drop_target: None,
             drag_motion: DragMotionState::default(),
-            reorder_before: None,
+            reorder_before: HashMap::new(),
             reorder_offsets: HashMap::new(),
             feedback_revision: 0,
             copy_flash: None,
@@ -499,7 +551,7 @@ impl ClipboardView {
             external_drag: None,
             drag_preview_window: None,
             drag_preparation: None,
-            drag_snapshot: None,
+            drag_snapshots: Default::default(),
             drag_deleted_ids: HashSet::new(),
             drag_viewport: Rc::new(Cell::new(None)),
             favorite_drop: Rc::new(FavoriteDropZone::default()),

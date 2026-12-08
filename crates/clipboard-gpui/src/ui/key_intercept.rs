@@ -1,33 +1,81 @@
 use super::*;
-#[cfg(not(target_os = "macos"))]
-use clipboard_platform::key_intercept::{self, InterceptedKey, InterceptedText};
-
-const ACTIVATION_POLL: Duration = Duration::from_millis(20);
-const ACTIVATION_ATTEMPTS: usize = 25;
+#[cfg(any(windows, target_os = "linux"))]
+use clipboard_platform::key_intercept::PanelKeyboardScope;
+#[cfg(target_os = "linux")]
+use clipboard_platform::key_intercept::{InterceptedKey, PanelInput};
+#[cfg(windows)]
+use clipboard_platform::key_intercept::{PanelInput, PanelInputEvent};
 
 impl ClipboardView {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     pub(super) fn key_intercept_events(
-        receiver: async_channel::Receiver<InterceptedKey>,
+        receiver: async_channel::Receiver<PanelInputEvent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<()> {
         let main_window = window.window_handle();
         cx.spawn_in(window, async move |view, cx| {
-            while let Ok(key) = receiver.recv().await {
-                let delivered = match key {
-                    // Bound actions update ClipboardView themselves, so the view must
-                    // not be leased while the keystroke is dispatched.
-                    InterceptedKey::Shortcut {
-                        key,
-                        control,
-                        shift,
+            while let Ok(event) = receiver.recv().await {
+                let delivered = match event {
+                    PanelInputEvent::Input {
+                        session,
+                        input,
+                        is_held,
+                        search_only,
                     } => cx.update(|window, cx| {
-                        window.dispatch_keystroke(shortcut_keystroke(key, control, shift), cx);
+                        let Some(view) = view.upgrade() else { return };
+                        let panel = view.read(cx);
+                        if !panel
+                            .key_interceptor
+                            .as_ref()
+                            .is_some_and(|hook| hook.accepts_input(session))
+                        {
+                            return;
+                        }
+                        if search_only && !panel.passive_search_focused(window, cx) {
+                            return;
+                        }
+                        match input {
+                            PanelInput::Shortcut {
+                                key,
+                                control,
+                                shift,
+                            } => {
+                                Self::dispatch_passive_shortcut(
+                                    &view,
+                                    shortcut_keystroke(key, control, shift),
+                                    is_held,
+                                    window,
+                                    cx,
+                                );
+                            }
+                            PanelInput::Text {
+                                text,
+                                unmodified_space,
+                            } => {
+                                view.update(cx, |panel, cx| {
+                                    panel.handle_passive_text(
+                                        text,
+                                        unmodified_space,
+                                        is_held,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }
                     }),
-                    InterceptedKey::Text(key) => {
+                    PanelInputEvent::Dismiss(session) => {
                         update_clipboard_window(&view, main_window, cx, |this, window, cx| {
-                            this.handle_typed_key(key, window, cx);
+                            if this
+                                .key_interceptor
+                                .as_ref()
+                                .is_some_and(|hook| hook.has_left(session))
+                            {
+                                this.paste_state.set_target(None);
+                                this.interrupt_paste_except(None);
+                                this.hide_window(window, cx);
+                            }
                         })
                     }
                 };
@@ -38,73 +86,155 @@ impl ClipboardView {
         })
     }
 
-    #[cfg(not(target_os = "macos"))]
-    fn handle_typed_key(
+    #[cfg(any(windows, target_os = "linux"))]
+    fn passive_search_focused(&self, window: &Window, cx: &App) -> bool {
+        self.window_show_task.is_none()
+            && !window.is_window_active()
+            && !self.onboarding_visible()
+            && !self.legacy_migration_visible()
+            && self.search.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn sync_panel_keyboard_scope(&self, window: &Window, cx: &App) {
+        if let Some(hook) = &self.key_interceptor {
+            let scope = if self.panel_keyboard_capture.value {
+                PanelKeyboardScope::Full
+            } else if self.passive_search_focused(window, cx) {
+                PanelKeyboardScope::Search
+            } else {
+                PanelKeyboardScope::Navigation
+            };
+            hook.set_keyboard_scope(scope);
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn dispatch_passive_shortcut(
+        view: &Entity<Self>,
+        keystroke: gpui_kit::Keystroke,
+        is_held: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if keystroke.key == "a"
+            && keystroke.modifiers.control
+            && !keystroke.modifiers.shift
+            && view.read(cx).passive_search_focused(window, cx)
+        {
+            view.update(cx, |view, cx| {
+                view.search
+                    .update(cx, |input, cx| input.select_all(window, cx));
+            });
+            return;
+        }
+        window.dispatch_event(
+            gpui_kit::PlatformInput::KeyDown(KeyDownEvent {
+                keystroke,
+                is_held,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        let view = view.read(cx);
+        if !view.panel_keyboard_capture.value {
+            view.sync_panel_keyboard_scope(window, cx);
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn handle_passive_text(
         &mut self,
-        key: InterceptedText,
+        text: String,
+        unmodified_space: bool,
+        is_held: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if key.unmodified_space
-            && self.batch_mode
-            && self.list_focus.is_focused(window)
-            && self.typing_activation.is_none()
-        {
-            if !key.is_held {
+        let from_list = self.panel_keyboard_capture.value && self.list_focus.is_focused(window);
+        if unmodified_space && self.batch_mode && from_list {
+            if !is_held {
                 self.toggle_focused_batch_mark(window, cx);
             }
             return;
         }
-        key.queue_for_replay();
-        if self.typing_activation.is_some() {
+        if self.onboarding_visible() || self.legacy_migration_visible() {
             return;
         }
-        // Typing from the list searches; a focused dialog or editor input keeps focus.
-        if self.list_focus.is_focused(window) && !self.onboarding_visible() {
-            self.search.update(cx, |input, cx| input.focus(window, cx));
+        if from_list {
+            self.focus_search(window, cx);
         }
-        if window.is_window_active() {
-            finish_typed_keys(true);
-        } else {
-            self.activate_for_input(window, cx);
+        if self.search.read(cx).focus_handle(cx).is_focused(window) {
+            self.search
+                .update(cx, |search, cx| search.replace(text, window, cx));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn key_intercept_events(
+        receiver: async_channel::Receiver<InterceptedKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn_in(window, async move |view, cx| {
+            while let Ok(key) = receiver.recv().await {
+                if cx
+                    .update(|window, cx| {
+                        let Some(view) = view.upgrade() else { return };
+                        if key.search_only && !view.read(cx).passive_search_focused(window, cx) {
+                            return;
+                        }
+                        match key.input {
+                            PanelInput::Shortcut {
+                                key: shortcut,
+                                control,
+                                shift,
+                            } => {
+                                Self::dispatch_passive_shortcut(
+                                    &view,
+                                    shortcut_keystroke(shortcut, control, shift),
+                                    key.is_held,
+                                    window,
+                                    cx,
+                                );
+                            }
+                            PanelInput::Text {
+                                character,
+                                unmodified_space,
+                            } => {
+                                view.update(cx, |view, cx| {
+                                    view.handle_passive_text(
+                                        character.to_string(),
+                                        unmodified_space,
+                                        key.is_held,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
     }
 
     pub(super) fn focus_search_for_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search.update(cx, |input, cx| input.focus(window, cx));
-        self.activate_for_input(window, cx);
-    }
-
-    /// Text input needs real focus for the IME; navigation works without it.
-    fn activate_for_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if window.is_window_active() {
-            return;
+        self.focus_search(window, cx);
+        #[cfg(any(windows, target_os = "linux"))]
+        window.defer(cx, |window, _| native_window::activate_for_input(window));
+        #[cfg(target_os = "macos")]
+        if !window.is_window_active() {
+            native_window::activate_for_input(window);
         }
-        native_window::activate_for_input(window);
-        if self.typing_activation.is_some() {
-            return;
-        }
-        let main = window.window_handle();
-        self.typing_activation = Some(cx.spawn_in(window, async move |view, cx| {
-            let mut active = false;
-            for _ in 0..ACTIVATION_ATTEMPTS {
-                cx.background_executor().timer(ACTIVATION_POLL).await;
-                active = update_clipboard_window(&view, main, cx, |_, window, _| {
-                    window.is_window_active()
-                })
-                .unwrap_or(false);
-                if active {
-                    break;
-                }
-            }
-            finish_typed_keys(active);
-            let _ = view.update(cx, |this, _| this.typing_activation = None);
-        }));
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn shortcut_keystroke(key: &'static str, control: bool, shift: bool) -> gpui_kit::Keystroke {
+fn shortcut_keystroke(key: impl Into<String>, control: bool, shift: bool) -> gpui_kit::Keystroke {
     gpui_kit::Keystroke {
         modifiers: gpui_kit::Modifiers {
             control,
@@ -115,17 +245,3 @@ fn shortcut_keystroke(key: &'static str, control: bool, shift: bool) -> gpui_kit
         key_char: None,
     }
 }
-
-/// Replay keys typed before activation, or drop them if focus never arrived.
-#[cfg(not(target_os = "macos"))]
-fn finish_typed_keys(active: bool) {
-    if !active {
-        key_intercept::discard_pending_text();
-    } else if let Err(error) = key_intercept::replay_pending_text() {
-        tracing::warn!(%error, "Could not replay typed keys");
-    }
-}
-
-/// The macOS panel receives typed keys directly; nothing is queued.
-#[cfg(target_os = "macos")]
-fn finish_typed_keys(_: bool) {}

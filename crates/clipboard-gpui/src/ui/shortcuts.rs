@@ -84,7 +84,29 @@ impl ClipboardView {
         }
     }
 
+    pub(super) fn replaces_win_v(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.win_v_replacement
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    pub(super) fn active_hotkey_choice(&self) -> &HotkeyPreference {
+        #[cfg(windows)]
+        if self.win_v_replacement {
+            return clipboard_platform::win_v::shortcut();
+        }
+        &self.hotkey_choice
+    }
+
     pub(super) fn select_hotkey(&mut self, choice: HotkeyPreference, cx: &mut Context<Self>) {
+        if self.replaces_win_v() {
+            return;
+        }
         if choice != self.hotkey_choice || self.hotkey.is_none() {
             self.onboarding_hotkey_used = false;
         }
@@ -204,6 +226,11 @@ impl ClipboardView {
             || !paste::is_external_target(window, event.target)
         {
             return;
+        }
+        // 槽位键是一次新的复制。进行中的投递由上面的 pending 守卫留着；
+        // 两条之间的空档要明确取消队列，不能静默丢掉剩余条目。
+        if self.paste_state.sequence_remaining().is_some() {
+            self.cancel_sequence(cx);
         }
         let request_id = self
             .paste_state

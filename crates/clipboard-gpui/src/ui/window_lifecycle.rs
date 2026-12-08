@@ -32,8 +32,11 @@ pub(super) fn update_clipboard_window<R>(
 }
 
 /// Drop an owner-held window handle when it still points at `window_id`.
-fn clear_handle_if_id(slot: &mut Option<AnyWindowHandle>, window_id: WindowId) -> bool {
-    slot.take_if(|handle| handle.window_id() == window_id)
+fn clear_handle_if_id<H: Copy + Into<AnyWindowHandle>>(
+    slot: &mut Option<H>,
+    window_id: WindowId,
+) -> bool {
+    slot.take_if(|handle| (*handle).into().window_id() == window_id)
         .is_some()
 }
 
@@ -60,10 +63,10 @@ impl ClipboardView {
         let mut changed = clear_handle_if_id(&mut self.history_menu_window, window_id);
         changed |= clear_handle_if_id(&mut self.settings_window, window_id);
         changed |= clear_handle_if_id(&mut self.hover_popup, window_id);
-        changed |= self
-            .todo_toast
-            .take_if(|handle| handle.window_id() == window_id)
-            .is_some();
+        if clear_handle_if_id(&mut self.translation.window, window_id) {
+            self.translation.document = None;
+            changed = true;
+        }
         if self
             .editor_window
             .take_if(|handle| handle.window_id() == window_id)
@@ -74,6 +77,7 @@ impl ClipboardView {
             if !self.editor_pending() && !self.todo_edit_saving {
                 self.release_editor_session();
             }
+            self.restore_main_after_editor(cx);
         }
         if changed {
             cx.notify();
@@ -215,7 +219,7 @@ impl ClipboardView {
     }
 
     pub(super) fn hide_visible_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if (self.card_drag_active(cx) && !self.onboarding_visible())
+        if self.main_hide_blocker(cx).is_some()
             || self.paste_state.pending()
             || self.paste_state.merging()
             || self.batch_pending
@@ -255,8 +259,14 @@ impl ClipboardView {
         let Some((interrupted, was_active)) = self.paste_state.deactivate(foreground) else {
             return;
         };
+        let lost_paste =
+            interrupted.request_id.is_some() || interrupted.sequence || interrupted.merge;
         self.apply_paste_interruption(interrupted);
-        if was_active {
+        if !was_active {
+            return;
+        }
+        // 只是点回原应用时目标失效即可，不必每次都弹通知。
+        if lost_paste {
             self.set_feedback_message(
                 tr(
                     self.language,
@@ -266,28 +276,39 @@ impl ClipboardView {
                 .into(),
             );
             self.is_error = false;
-            cx.notify();
         }
+        cx.notify();
     }
 
     pub(super) fn close_history_menu(&mut self, cx: &mut App) -> bool {
+        let pending = self.pending_history_menu.take().is_some();
         let Some(menu) = self.history_menu_window.take() else {
-            return false;
+            return pending;
         };
         cx.defer(move |cx| {
-            let _ = menu.update(cx, |_, window, _| window.remove_window());
+            let _ = menu.update(cx, |this, window, cx| this.close(window, cx));
         });
         true
     }
 
-    pub(super) fn hide_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Only an in-panel note blocks hiding; standalone editors remain usable.
+    pub(super) fn main_hide_blocker(&self, cx: &App) -> Option<&'static str> {
         if self.card_drag_active(cx) && !self.onboarding_visible() {
-            return;
+            Some(tr(
+                self.language,
+                "请先结束拖动，然后重试。",
+                "Finish dragging, then try again.",
+            ))
+        } else if self.note_original.is_some() {
+            self.editor_draft_blocker(cx)
+        } else {
+            None
         }
-        // A standalone editor survives panel hiding. An in-panel note is only
-        // dismissed automatically when it is clean and not saving.
-        if self.note_original.is_some()
-            && (self.editor_draft_blocker(cx).is_some() || !self.close_editor(window, cx))
+    }
+
+    pub(super) fn hide_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.main_hide_blocker(cx).is_some()
+            || (self.note_original.is_some() && !self.close_editor(window, cx))
         {
             return;
         }
@@ -300,6 +321,10 @@ impl ClipboardView {
     }
 
     pub(super) fn prepare_to_hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if let Some(interceptor) = &self.key_interceptor {
+            interceptor.end_session();
+        }
         self.scroll_top_position.finish();
         self.close_history_menu(cx);
         self.window_show_task = None;
@@ -310,6 +335,7 @@ impl ClipboardView {
             return;
         }
         self.close_hover_preview("main_hiding", cx);
+        self.close_memo_preview(cx);
         if let Some(interrupted) = self.paste_state.hide() {
             self.apply_paste_interruption(interrupted);
         }
@@ -325,7 +351,7 @@ impl ClipboardView {
             self.arm_history_query(reload, false, cx);
         }
     }
-    /// 当前打开的覆盖层，按 Esc 关闭优先级排列（同时至多一层）。
+    /// 按 Esc 处理当前编辑器或覆盖层。
     pub(super) fn active_overlay(&self) -> Option<Overlay> {
         if self.note_original.is_some() {
             Some(Overlay::Editor)
@@ -384,6 +410,10 @@ impl ClipboardView {
                 }
             }
             None => {
+                if self.close_memo_preview(cx) {
+                    window.focus(&self.list_focus, cx);
+                    return;
+                }
                 if self.paste_state.pending() || self.paste_state.merging() {
                     return;
                 }

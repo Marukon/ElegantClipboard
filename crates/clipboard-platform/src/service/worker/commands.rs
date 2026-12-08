@@ -17,14 +17,27 @@ impl Worker {
                 category,
                 group_id,
                 limit,
+                offset,
                 generation,
             } => {
+                let reason = if generation != self.generation
+                    || favorite_only != self.favorite_only
+                    || search != self.search
+                    || group_id != self.group_id
+                    || category != self.category
+                {
+                    super::SnapshotReason::Scope
+                } else {
+                    super::SnapshotReason::Page
+                };
                 self.search = search;
                 self.favorite_only = favorite_only;
                 self.category = category;
                 self.group_id = group_id;
                 self.limit = limit;
+                self.offset = offset;
                 self.generation = generation;
+                return self.send_snapshot(reason);
             }
             Command::Capture(text) => {
                 self.history.capture_with_media(&text, &self.images_dir)?;
@@ -177,8 +190,8 @@ impl Worker {
                 };
                 self.send_event(Event::Status(message.into()))?;
             }
-            Command::TogglePin(id) => {
-                self.history.toggle_pin(id)?;
+            Command::TogglePin { id, favorite_only } => {
+                self.history.toggle_pin(id, favorite_only)?;
             }
             Command::BumpToTop(id) => {
                 self.history.bump_to_top(id)?;
@@ -289,6 +302,13 @@ impl Worker {
                     enabled,
                     Preferences::set_search_auto_clear,
                     Event::SearchAutoClearSaved,
+                );
+            }
+            Command::SetPanelKeyboardCapture(enabled) => {
+                return self.save_setting(
+                    enabled,
+                    Preferences::set_panel_keyboard_capture,
+                    Event::PanelKeyboardCaptureSaved,
                 );
             }
             Command::SetPasteCloseWindow(enabled) => {
@@ -426,34 +446,54 @@ impl Worker {
                 self.send_event(Event::NoteSaved(result))?;
                 return Ok(());
             }
-            Command::ListTodos => {
-                self.send_event(Event::Todos(self.history.list_todos()?))?;
-                return Ok(());
-            }
-            Command::AddTodo { text, kind } => {
-                self.history.add_todo(&text, kind)?;
-                self.send_event(Event::Todos(self.history.list_todos()?))?;
-                return Ok(());
+            Command::ListTodos => return self.emit_todos(),
+            Command::AddTodo {
+                title,
+                text,
+                reminder_at,
+            } => {
+                let id = self.history.add_todo(&title, &text, reminder_at)?;
+                self.send_event(Event::TodoSaved(id))?;
+                return self.emit_todos();
             }
             Command::SetTodoStatus { id, status } => {
                 self.history.set_todo_status(id, status)?;
-                self.send_event(Event::Todos(self.history.list_todos()?))?;
-                return Ok(());
+                return self.emit_todos();
             }
-            Command::UpdateTodo { id, text } => {
-                self.history.update_todo(id, &text)?;
-                self.send_event(Event::Todos(self.history.list_todos()?))?;
-                return Ok(());
+            Command::UpdateTodo {
+                id,
+                title,
+                text,
+                reminder_at,
+            } => {
+                self.history.update_todo(id, &title, &text, reminder_at)?;
+                self.send_event(Event::TodoSaved(id))?;
+                return self.emit_todos();
+            }
+            Command::SetTodoPinned { id, pinned } => {
+                self.history.set_todo_pinned(id, pinned)?;
+                return self.emit_todos();
             }
             Command::DeleteTodo(id) => {
                 self.history.delete_todo(id)?;
-                self.send_event(Event::Todos(self.history.list_todos()?))?;
-                return Ok(());
+                self.emit_todos()?;
+                return self.emit_todo_desk_notes(None);
+            }
+            Command::ListTodoDeskNotes => return self.emit_todo_desk_notes(None),
+            Command::PlaceTodoDeskNote { id, x, y } => {
+                self.history.place_todo_desk_note(id, x, y)?;
+                return self.emit_todo_desk_notes(Some(id));
+            }
+            Command::MoveTodoDeskNote { id, x, y } => {
+                return self.history.move_todo_desk_note(id, x, y);
+            }
+            Command::RemoveTodoDeskNote(id) => {
+                self.history.remove_todo_desk_note(id)?;
+                return self.emit_todo_desk_notes(None);
             }
             Command::ReorderTodo { from, to, after } => {
                 self.history.reorder_todo(from, to, after)?;
-                self.send_event(Event::Todos(self.history.list_todos()?))?;
-                return Ok(());
+                return self.emit_todos();
             }
             Command::ListRunningApps => {
                 let apps = source_app::running_apps(&self.icons_dir);
@@ -526,6 +566,9 @@ impl Worker {
                 ))?;
                 return Ok(());
             }
+            Command::ConfigureWebDav(config) => return self.configure_webdav(config),
+            Command::RunWebDav(action) => return self.start_webdav(action, false),
+            Command::Translation(command) => return self.handle_translation(command),
             Command::Pause(paused) => return self.handle_pause(paused),
         }
         self.snapshot()

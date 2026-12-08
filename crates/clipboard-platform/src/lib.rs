@@ -11,6 +11,7 @@ pub mod elevation;
 pub mod external_drag;
 #[cfg(windows)]
 pub mod hotkey;
+pub mod http_proxy;
 #[cfg(windows)]
 mod instance;
 #[cfg(windows)]
@@ -33,6 +34,9 @@ mod shortcut_parse;
 #[cfg(windows)]
 pub mod source_app;
 pub mod source_app_types;
+#[cfg(windows)]
+#[path = "windows/win_v.rs"]
+pub mod win_v;
 pub mod window_effect;
 #[cfg(target_os = "linux")]
 pub use linux::{
@@ -45,6 +49,8 @@ pub use macos::{autostart, desktop, external_drag, hotkey, outside_click, source
 mod instance;
 mod sequence;
 mod service;
+pub mod translation;
 pub mod update;
+pub mod webdav;
 pub use sequence::clipboard_sequence;
 pub use service::*;

@@ -1,96 +1,37 @@
+mod opening;
+#[cfg(all(test, windows))]
+mod opening_tests;
+
 use super::*;
 
 impl ClipboardView {
     pub(super) fn open_settings_window(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
-        self.close_hover_preview("settings_opening", cx);
-        // The history window floats above every app; hide it so settings is not covered.
-        let main_window = self.main_window;
-        let view = cx.weak_entity();
-        cx.defer(move |cx| {
-            let _ = main_window.update(cx, |_, window, cx| {
-                view.update(cx, |this, cx| this.hide_window(window, cx))
-            });
-            cx.activate(true);
-        });
-        if let Some(handle) = self.settings_window {
-            if handle
-                .update(cx, |_, window, _| {
-                    native_window::set_window_visible(window, true)
-                })
-                .is_ok()
-            {
-                return;
-            }
-            self.settings_window = None;
-        }
+        // Queue one transaction even for reuse: settings observes this view, and
+        // the tray callback can still be borrowing both the view and the main window.
         if self.settings_window_opening {
             return;
         }
 
         self.settings_window_opening = true;
-        self.refresh_data_size(cx);
-        self.refresh_daily_counts(cx);
-        cx.notify();
+        let main = self.main_window;
         let owner = cx.weak_entity();
-        // Run after this view's update releases its borrow; unlike a spawned task,
-        // a deferred effect also runs when the main window is hidden in the tray.
         cx.defer(move |cx| {
-            let Some(owner_entity) = owner.upgrade() else {
+            let Some(owner) = owner.upgrade() else {
                 return;
             };
-            let (theme, language) =
-                owner_entity.update(cx, |owner, _| (owner.theme, owner.language));
-            let window_effect = owner_entity.read(cx).window_effect.value;
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(800.), px(540.)),
-                    cx,
-                ))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(tr(language, "设置", "Settings").into()),
-                    ..TitleBar::title_bar_options()
-                }),
-                window_min_size: Some(size(px(700.), px(420.))),
-                focus: true,
-                show: true,
-                app_id: Some("com.aslant.ElegantClipboard.settings".into()),
-                ..TitleBar::window_options()
-            };
-            let settings_owner = owner.clone();
-            let close_owner = owner.clone();
-            let opened = gpui_kit::open_window(options, cx, move |window, cx| {
-                apply_theme(theme, window, cx);
-                acrylic::init_window_effect(window_effect, window, cx);
-                window.set_window_title(tr(language, "设置", "Settings"));
-                window.on_window_should_close(cx, move |window, cx| {
-                    let _ = close_owner.update(cx, |owner, cx| {
-                        owner.settings_window = None;
-                        cx.notify();
-                    });
-                    // Let GPUI destroy the HWND; a system close leaves it to drop a dead handle.
-                    window.remove_window();
-                    false
-                });
-                cx.new(|cx| SettingsWindowView::new(settings_owner.clone(), page, window, cx))
-            });
-            owner_entity.update(cx, |owner, cx| {
-                owner.settings_window_opening = false;
-                match opened {
-                    Ok((handle, _)) => {
-                        owner.settings_window = Some(handle);
-                    }
-                    Err(error) => {
-                        owner.set_feedback_message(format!(
-                            "{}: {error:?}",
-                            tr(
-                                owner.language,
-                                "无法打开设置窗口",
-                                "Unable to open settings"
-                            )
-                        ));
-                        owner.is_error = true;
-                    }
+            let result = main
+                .update(cx, |_, window, cx| {
+                    opening::present(&owner, page, window, cx)
+                })
+                .and_then(|result| result);
+            owner.update(cx, |this, cx| {
+                this.settings_window_opening = false;
+                if let Err(error) = result {
+                    this.set_feedback_message(format!(
+                        "{}: {error:#}",
+                        tr(this.language, "无法打开设置窗口", "Unable to open settings")
+                    ));
+                    this.is_error = true;
                 }
                 cx.notify();
             });
@@ -113,9 +54,24 @@ impl SettingsWindowView {
             let owner = owner.read(cx);
             let fonts = owner.fonts.value.clone();
             let language = owner.language;
+            let revision = owner.webdav.revision;
+            let webdav = (revision != this.webdav.revision).then(|| owner.webdav.config.clone());
+            let translation_revision = owner.translation.revision;
+            let translation = (translation_revision != this.translation.revision)
+                .then(|| owner.translation.config.clone());
             let language_changed = language != this.language;
             this.language = language;
             this.sync_font_selects(&fonts, language, language_changed, window, cx);
+            if let Some(config) = webdav {
+                this.webdav.sync_saved(&config, revision, window, cx);
+            }
+            if let Some(config) = translation {
+                this.translation
+                    .sync_saved(&config, translation_revision, window, cx);
+            }
+            if language_changed {
+                this.translation.sync_language(language, window, cx);
+            }
             cx.notify();
         });
         let release_subscription = cx.observe_release(&entity, |this, owner, cx| {
@@ -249,12 +205,23 @@ impl SettingsWindowView {
             window,
             cx,
         );
+        let state = &entity.read(cx).webdav;
+        let revision = state.revision;
+        let config = state.config.clone();
+        let webdav = settings_webdav::WebDavForm::new(&config, revision, window, cx);
+        let state = &entity.read(cx).translation;
+        let revision = state.revision;
+        let config = state.config.clone();
+        let translation =
+            settings_translation::TranslationForm::new(&config, revision, language, window, cx);
         Self {
             owner,
             _owner_subscription: subscription,
             _owner_release_subscription: release_subscription,
             language,
             page,
+            webdav,
+            translation,
             shortcut_input: None,
             shortcut_editing: None,
             shortcut_capture_focus: cx.focus_handle(),
@@ -317,8 +284,10 @@ impl SettingsWindowView {
             if next == owner.app_filter.value {
                 return true;
             }
+            // 上一轮还在保存时，pending 本来就是 true，不能当成这次已经收下。
+            let idle = !owner.app_filter.pending;
             owner.save_app_filter(next, cx);
-            owner.app_filter.pending
+            idle && owner.app_filter.pending
         });
         if accepted {
             self.app_filter_error = false;

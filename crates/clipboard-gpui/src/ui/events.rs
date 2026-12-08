@@ -58,8 +58,21 @@ impl ClipboardView {
             Event::Snapshot {
                 items,
                 total,
+                offset,
+                structural,
+                all_page,
                 generation,
-            } => self.apply_snapshot(items, total, generation, cx),
+            } => self.apply_snapshot(
+                history_events::HistorySnapshot {
+                    items,
+                    total,
+                    offset: usize::try_from(offset).unwrap_or(0),
+                    structural,
+                    generation,
+                    all_page,
+                },
+                cx,
+            ),
             Event::Preview {
                 id,
                 generation,
@@ -87,15 +100,14 @@ impl ClipboardView {
                 generation,
                 result,
             } => self.apply_reordered(from, generation, result, cx),
-            Event::Status(message) => {
-                if visible_completion(&message) {
-                    false
-                } else {
+            Event::Status(message) => match status_feedback(&message) {
+                None => false,
+                Some(is_error) => {
                     self.set_feedback_message(localize_service_message(self.language, message));
-                    self.is_error = false;
+                    self.is_error = is_error;
                     true
                 }
-            }
+            },
             Event::Copied {
                 id,
                 purpose,
@@ -158,6 +170,19 @@ impl ClipboardView {
                     |this| &mut this.search_auto_clear,
                     ("保存搜索清空失败", "Failed to save search clearing"),
                 );
+                true
+            }
+            Event::PanelKeyboardCaptureSaved(result) => {
+                self.acknowledge_save(
+                    result,
+                    |this| &mut this.panel_keyboard_capture,
+                    (
+                        "保存键盘接管设置失败",
+                        "Failed to save keyboard capture setting",
+                    ),
+                );
+                #[cfg(any(windows, target_os = "linux"))]
+                self.sync_panel_keyboard_scope(window, cx);
                 true
             }
             Event::PasteCloseWindowSaved(result) => {
@@ -266,6 +291,18 @@ impl ClipboardView {
             Event::CaptureFormatsSaved(result) => self.apply_capture_formats_saved(result),
             Event::AppFilterSaved(result) => self.apply_app_filter_saved(result),
             Event::Todos(todos) => self.apply_todos(todos, window, cx),
+            Event::TodoDeskNotes { notes, placed } => self.apply_todo_desk_notes(notes, placed, cx),
+            Event::TodoSaved(id) => self.apply_todo_saved(id, cx),
+            Event::TodoDayChanged => {
+                if self.todos_open {
+                    self.sync_todo_layout(window, cx);
+                }
+                self.todos_open
+            }
+            Event::TodoReminders(reminders) => {
+                super::todo_notice::show_due_reminders(reminders, self.language, cx);
+                false
+            }
             Event::RunningApps(apps) => {
                 self.running_apps_pending = false;
                 self.running_apps = apps;
@@ -281,6 +318,17 @@ impl ClipboardView {
             Event::AutostartSaved(result) => self.apply_autostart_saved(result),
             Event::DataSize(result) => self.apply_data_size(result),
             Event::DailyCounts(result) => self.apply_daily_counts(result),
+            Event::WebDavConfigured(result) => self.apply_webdav_configured(result, cx),
+            Event::WebDavStarted { action, automatic } => {
+                self.apply_webdav_started(action, automatic)
+            }
+            Event::WebDavFinished {
+                action,
+                automatic,
+                last_sync,
+                result,
+            } => self.apply_webdav_finished(action, automatic, last_sync, result, cx),
+            Event::Translation(event) => self.apply_translation_event(event, window, cx),
             Event::DatabaseOptimized(size) => {
                 self.database_maintenance_pending = false;
                 self.data_size = Some(size);
@@ -429,7 +477,6 @@ impl ClipboardView {
             }
             FailureKind::Todo => {
                 self.todos_pending = false;
-                self.todo_notice = None;
                 if std::mem::take(&mut self.todo_reorder_pending) {
                     self.drag_motion = DragMotionState::default();
                     self.todo_drop_target = None;
@@ -455,9 +502,11 @@ impl ClipboardView {
             FailureKind::Other if self.note_save_pending => {
                 self.note_save_pending = false;
                 self.editor_error = Some(message.clone());
+                self.note_input
+                    .update(cx, |input, cx| input.set_disabled(false, cx));
                 window.refresh();
             }
-            FailureKind::Other | FailureKind::SaveAs(_) => {}
+            FailureKind::TodoDeskNote | FailureKind::Other | FailureKind::SaveAs(_) => {}
         }
         if orphaned_editor_failed {
             self.abandon_orphaned_editor(window, cx);
@@ -472,4 +521,35 @@ fn visible_completion(message: &str) -> bool {
     message == "已打开数据目录"
         || message == "已在资源管理器中定位"
         || message.starts_with("已在资源管理器中定位第一项，共")
+        || message == "已添加到收藏"
+        || message == "已取消收藏"
+}
+
+/// `None`：界面已经能看到结果，不发通知。`Some(true)`：只完成一部分，按失败通知。
+fn status_feedback(message: &str) -> Option<bool> {
+    if visible_completion(message) {
+        None
+    } else if message.starts_with("部分原生格式") {
+        Some(true)
+    } else {
+        Some(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{status_feedback, visible_completion};
+
+    #[test]
+    fn partial_format_status_notifies_as_an_error_and_visible_favorites_stay_quiet() {
+        assert_eq!(status_feedback("部分原生格式未写回：CF_HTML"), Some(true));
+        assert_eq!(
+            status_feedback("部分原生格式未保存：Foo（太大）"),
+            Some(true)
+        );
+        assert!(visible_completion("已添加到收藏"));
+        assert_eq!(status_feedback("已取消收藏"), None);
+        assert_eq!(status_feedback("已打开数据目录"), None);
+        assert_eq!(status_feedback("其他状态"), Some(false));
+    }
 }

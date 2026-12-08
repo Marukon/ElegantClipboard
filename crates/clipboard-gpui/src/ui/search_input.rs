@@ -1,6 +1,40 @@
 use super::*;
 
 impl ClipboardView {
+    pub(super) fn focus_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn passive_search_caret(&self) -> impl IntoElement + use<> {
+        let search = self.search.clone();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, cx| {
+                if window.is_window_active() {
+                    return;
+                }
+                let input = search.read(cx);
+                if !input.focus_handle(cx).is_focused(window) || !input.selected_range().is_empty()
+                {
+                    return;
+                }
+                // Kit hides its native caret when the panel deliberately leaves OS focus elsewhere.
+                let Some(geometry) = input.prepaint_caret_geometry() else {
+                    return;
+                };
+                let mut caret = geometry.cursor_bounds();
+                caret.origin.x = window.pixel_snap_point(caret.origin).x;
+                let caret = caret.intersect(&geometry.input_bounds());
+                if caret.size.width > px(0.) && caret.size.height > px(0.) {
+                    window.paint_quad(fill(caret, cx.theme().caret));
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
     pub(super) fn handle_search_input(
         &mut self,
         event: &InputEvent,
@@ -11,6 +45,7 @@ impl ClipboardView {
             self.todo_layout.borrow_mut().invalidate_filter();
         }
         if self.todos_open && matches!(event, InputEvent::Change) {
+            self.close_memo_preview(cx);
             self.sync_todo_layout(window, cx);
             cx.notify();
             return;

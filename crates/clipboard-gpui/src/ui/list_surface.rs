@@ -22,6 +22,7 @@ impl Render for ListSurface {
             .owner
             .update(cx, |view, cx| {
                 if view.todos_open {
+                    view.list_smooth_scroll.reset();
                     view.sync_todo_layout(window, cx);
                     let request = if view.card_drag_active(cx) {
                         view.todo_drag_source_id().zip(view.todo_drop_target)
@@ -31,11 +32,17 @@ impl Render for ListSurface {
                         None
                     };
                     let layout = view.todo_layout.borrow();
-                    view.drag_motion
-                        .update(request, layout.ids.iter().copied(), &layout.offsets);
+                    view.drag_motion.update(
+                        request,
+                        |id| layout.indexes.get(&id).copied(),
+                        &layout.drag_offsets,
+                    );
                     drop(layout);
                     view.render_todos(cx).into_any_element()
                 } else {
+                    if view.list_smooth_scroll.advance(&view.scroll) {
+                        window.request_animation_frame();
+                    }
                     let request = if view.card_drag_active(cx) {
                         view.drag_source_id().zip(view.drop_target)
                     } else if view.reorder_pending {
@@ -45,7 +52,7 @@ impl Render for ListSurface {
                     };
                     view.drag_motion.update(
                         request,
-                        view.history.items.iter().map(|item| item.id),
+                        |id| view.history.item_index(id),
                         &view.row_offsets,
                     );
                     view.render_history_list(history_empty_state(view, cx), cx)

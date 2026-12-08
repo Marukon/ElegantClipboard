@@ -1,5 +1,4 @@
 use super::*;
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tooltip::Tooltip;
 
 impl ClipboardView {
@@ -20,41 +19,15 @@ impl ClipboardView {
         if !std::mem::take(&mut self.feedback_pending) || self.message.is_empty() {
             return;
         }
-        if let Some(handle) = self.settings_window {
-            let notification = feedback_notification(self.message.clone(), self.is_error);
-            if handle
-                .update(cx, |_, window, cx| {
-                    window.push_notification(notification.id::<ClipboardView>(), cx);
-                })
-                .is_ok()
-            {
-                return;
-            }
-        }
+        Self::show_desktop_notice(self.message.clone(), cx);
+    }
 
-        if !self.onboarding_visible()
-            && self
-                .main_window
-                .update(cx, |_, window, cx| {
-                    if !native_window::is_window_shown(window)
-                        || native_window::is_window_minimized(window)
-                    {
-                        return false;
-                    }
-                    window.push_notification(
-                        feedback_notification(self.message.clone(), self.is_error)
-                            .id::<ClipboardView>()
-                            .placement(gpui_kit::Anchor::BottomCenter),
-                        cx,
-                    );
-                    true
-                })
-                .unwrap_or(false)
-        {
+    /// Desktop toast only. Never mount a notification inside a clipboard window.
+    pub(super) fn show_desktop_notice(message: impl Into<String>, cx: &App) {
+        let message = message.into();
+        if message.is_empty() {
             return;
         }
-
-        let message = self.message.clone();
         cx.background_executor()
             .spawn(async move {
                 if let Err(error) =
@@ -116,9 +89,9 @@ impl ClipboardView {
             };
             if self.todos_open {
                 if self.language == LanguagePreference::English {
-                    format!("{count} to-dos")
+                    format!("{count} TODOs")
                 } else {
-                    format!("{count} 条备忘")
+                    format!("{count} 条待办")
                 }
             } else if self.language == LanguagePreference::English {
                 format!("{count} items")
@@ -130,7 +103,7 @@ impl ClipboardView {
 
     fn paste_mode_label(&self, window: &Window) -> String {
         if self.todos_open {
-            return tr(self.language, "备忘录", "Memos").to_owned();
+            return tr(self.language, "待办", "TODO").to_owned();
         }
         let can_paste = self.paste_state.target().is_some_and(|target| {
             self._tray.is_some() && paste::is_external_target(window, target)
@@ -152,29 +125,6 @@ impl ClipboardView {
     }
 }
 
-// A typed Notification pins its icon at top: 18px, so the mark and the line
-// box stop sharing a center. Build the row here instead.
-fn feedback_notification(message: impl Into<SharedString>, error: bool) -> Notification {
-    let message = message.into();
-    Notification::new().content(move |_, _, cx| {
-        let (icon, color) = if error {
-            (IconName::CircleX, cx.theme().danger)
-        } else {
-            (IconName::CircleCheck, cx.theme().success)
-        };
-        div()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap_2()
-            .text_sm()
-            .line_height(relative(1.))
-            .child(Icon::new(icon).size_4().flex_shrink_0().text_color(color))
-            .child(div().min_w_0().child(message.clone()))
-            .into_any_element()
-    })
-}
-
 impl Render for ClipboardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self
@@ -187,6 +137,7 @@ impl Render for ClipboardView {
         }
         window_shell(cx)
             .child(pointer_press_layer(cx))
+            .children(self.history_menu_probe(cx))
             .child(
                 div()
                     .id("window-drag-handle")

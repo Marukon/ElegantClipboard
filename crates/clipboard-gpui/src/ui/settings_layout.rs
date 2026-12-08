@@ -6,15 +6,17 @@ use gpui_kit::component::{
 };
 
 impl SettingsPage {
-    pub(super) const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 11] = [
         Self::General,
+        Self::Shortcuts,
         Self::Display,
         Self::Todos,
         Self::Theme,
         Self::Data,
+        Self::WebDav,
+        Self::Translation,
         Self::AppFilter,
         Self::Audio,
-        Self::Shortcuts,
         Self::About,
     ];
 
@@ -22,9 +24,11 @@ impl SettingsPage {
         match self {
             Self::General => tr(language, "常规", "General"),
             Self::Display => tr(language, "显示", "Display"),
-            Self::Todos => tr(language, "备忘录", "Memos"),
+            Self::Todos => tr(language, "待办", "TODO"),
             Self::Theme => tr(language, "外观", "Appearance"),
             Self::Data => tr(language, "数据", "Data"),
+            Self::WebDav => tr(language, "WebDAV 同步", "WebDAV sync"),
+            Self::Translation => tr(language, "翻译", "Translation"),
             Self::AppFilter => tr(language, "应用过滤", "App filter"),
             Self::Audio => tr(language, "音效", "Audio"),
             Self::Shortcuts => tr(language, "快捷键", "Shortcuts"),
@@ -39,6 +43,8 @@ impl SettingsPage {
             Self::Todos => IconName::CircleCheck,
             Self::Theme => IconName::Palette,
             Self::Data => IconName::HardDrive,
+            Self::WebDav => IconName::RefreshCw,
+            Self::Translation => IconName::FileText,
             Self::AppFilter => IconName::Search,
             Self::Audio => IconName::Bell,
             Self::Shortcuts => IconName::SquareTerminal,
@@ -101,8 +107,8 @@ const SECTIONS: &[Section] = &[
         page: SettingsPage::Todos,
         chinese: "主页入口",
         english: "Home tab",
-        description_chinese: "隐藏备忘录入口不会删除已有内容。",
-        description_english: "Hiding the memo tab does not delete existing memos.",
+        description_chinese: "隐藏待办入口不会删除已有待办。",
+        description_english: "Hiding the TODO tab does not delete existing TODOs.",
         content: SettingsWindowView::settings_todo_tab_content,
     },
     Section {
@@ -112,14 +118,6 @@ const SECTIONS: &[Section] = &[
         description_chinese: "卡片外观与历史列表相同",
         description_english: "Same card appearance as history",
         content: SettingsWindowView::settings_todo_list_content,
-    },
-    Section {
-        page: SettingsPage::Todos,
-        chinese: "提醒",
-        english: "Reminders",
-        description_chinese: "开启后，添加备忘录或完成待办会在屏幕右下角弹出，3 秒后消失，也可点关闭。不进入主窗口。",
-        description_english: "After adding a memo or completing a to-do, a toast appears at the bottom-right of the screen. It closes after 3 seconds or when dismissed, and does not appear inside the main window.",
-        content: SettingsWindowView::settings_todo_toast_content,
     },
     Section {
         page: SettingsPage::Display,
@@ -192,6 +190,38 @@ const SECTIONS: &[Section] = &[
         description_chinese: "导入/恢复写入当前保存位置（可先在「本地数据」更改位置），会替换该处历史并重启。旧版 ZIP 只导入历史与媒体；GPUI 备份含设置。「重置应用」可勾选设置、保存位置与历史；默认勾选前两项。",
         description_english: "Import/restore writes into the current save location (change it under Local data first if needed), replaces history there, and restarts. Legacy ZIP: history and media only. GPUI backup includes settings. Reset app lets you choose settings, save location, and history; the first two are checked by default.",
         content: SettingsWindowView::settings_import_content,
+    },
+    Section {
+        page: SettingsPage::WebDav,
+        chinese: "连接",
+        english: "Connection",
+        description_chinese: "",
+        description_english: "",
+        content: SettingsWindowView::settings_webdav_connection,
+    },
+    Section {
+        page: SettingsPage::WebDav,
+        chinese: "同步选项",
+        english: "Sync options",
+        description_chinese: "",
+        description_english: "",
+        content: SettingsWindowView::settings_webdav_selection,
+    },
+    Section {
+        page: SettingsPage::WebDav,
+        chinese: "同步操作",
+        english: "Sync actions",
+        description_chinese: "",
+        description_english: "",
+        content: SettingsWindowView::settings_webdav_actions,
+    },
+    Section {
+        page: SettingsPage::Translation,
+        chinese: "",
+        english: "",
+        description_chinese: "",
+        description_english: "",
+        content: SettingsWindowView::settings_translation_content,
     },
     Section {
         page: SettingsPage::AppFilter,
@@ -327,13 +357,6 @@ impl Render for SettingsWindowView {
             .sync(card_size, fonts_pending, window, cx);
         self.preview_font_size
             .sync(preview_size, fonts_pending, window, cx);
-        let locale = match language {
-            LanguagePreference::Chinese => "zh-CN",
-            LanguagePreference::English => "en",
-        };
-        if &*gpui_kit::component::locale() != locale {
-            gpui_kit::component::set_locale(locale);
-        }
         window.set_window_title(tr(language, "设置", "Settings"));
         let settings = cx.entity().downgrade();
         let pages = SettingsPage::ALL.map(|page| {
@@ -454,5 +477,19 @@ impl Render for SettingsWindowView {
                     .pages(pages),
                 ),
             )
+    }
+}
+
+#[cfg(test)]
+mod page_order {
+    use super::SettingsPage;
+
+    #[test]
+    fn shortcuts_follow_general_and_indexes_match_the_sidebar() {
+        assert_eq!(SettingsPage::General as usize, 0);
+        assert_eq!(SettingsPage::Shortcuts as usize, 1);
+        for (index, page) in SettingsPage::ALL.into_iter().enumerate() {
+            assert_eq!(page as usize, index);
+        }
     }
 }

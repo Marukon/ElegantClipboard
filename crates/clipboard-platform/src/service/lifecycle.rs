@@ -4,14 +4,16 @@ use super::{
     capture::{CaptureState, WatchHandler},
     data_directory,
     queue::{CaptureFeedback, CommandQueue},
-    worker::Worker,
+    worker::{TranslationWorker, WebDavWorker, Worker},
 };
 use crate::instance::InstanceSignal;
 use crate::sequence::current_sequence;
+use crate::translation::TranslationConfig;
+use crate::webdav::{LAST_SYNC_KEY, WebDavConfig};
 use anyhow::Result;
 use clipboard_core::{
     ContentCategory, History,
-    database::Database,
+    database::{Database, SettingsRepository},
     preferences::{PreferenceSnapshot, Preferences},
 };
 use clipboard_rs::WatcherShutdown;
@@ -40,6 +42,9 @@ pub struct Service {
     pub initial_data_warning: Option<String>,
     pub initial_legacy_migration: Option<LegacyMigrationStatus>,
     pub initial_preferences: PreferenceSnapshot,
+    pub initial_webdav: WebDavConfig,
+    pub initial_webdav_last_sync: Option<String>,
+    pub initial_translation: TranslationConfig,
 }
 
 impl Service {
@@ -50,12 +55,11 @@ impl Service {
         let data_directory = data_directory::prepare(data_dir)?;
         let data_dir = data_directory.path;
         let instance_lock = data_directory.lock;
-        // Startup happens before entering the GUI event loop; subsequent DB work is
-        // exclusively owned by the worker thread.
+        // Startup precedes the UI event loop; the worker owns subsequent database writes.
         let db = Database::new(data_dir.join("clipboard.db"))?;
         let history = History::new(&db);
         let migration = history.legacy_migration_status(&data_dir)?;
-        let (initial_legacy_migration, initial_data_warning) = if migration.pending {
+        let (initial_legacy_migration, mut initial_data_warning) = if migration.pending {
             (
                 Some(LegacyMigrationStatus {
                     pending: true,
@@ -73,6 +77,14 @@ impl Service {
                 .map(|error| format!("清理旧文件副本未完成，将在下次启动重试：{error:#}"));
             (None, warning)
         };
+        // The instance lock is held and no editor can have an unsaved draft yet.
+        if let Err(error) = history.sweep_todo_assets_on_startup(&data_dir) {
+            let warning = format!("清理待办附件未完成，将在下次启动重试：{error:#}");
+            initial_data_warning = Some(match initial_data_warning {
+                Some(previous) => format!("{previous}\n{warning}"),
+                None => warning,
+            });
+        }
         let preferences = Preferences::new(&db);
         let mut initial_preferences = preferences.snapshot()?;
         if !initial_preferences.onboarding_completed
@@ -94,6 +106,17 @@ impl Service {
             ..Default::default()
         }));
         let stop = Arc::new(AtomicBool::new(false));
+        let webdav_settings = SettingsRepository::new(&db);
+        let initial_webdav = WebDavConfig::load(&webdav_settings)?;
+        let initial_webdav_last_sync = webdav_settings.get(LAST_SYNC_KEY)?;
+        let webdav = WebDavWorker::new(initial_webdav.clone(), webdav_settings, stop.clone());
+        let translation_settings = SettingsRepository::new(&db);
+        let initial_translation = TranslationConfig::load(&translation_settings)?;
+        let translation = TranslationWorker::new(
+            initial_translation.clone(),
+            translation_settings,
+            stop.clone(),
+        );
         let monitor_types = initial_preferences.monitor_types;
         let app_filter = initial_preferences.app_filter.clone();
         let mut service = Self {
@@ -108,6 +131,9 @@ impl Service {
             initial_data_warning,
             initial_legacy_migration,
             initial_preferences,
+            initial_webdav,
+            initial_webdav_last_sync,
+            initial_translation,
             data_dir,
         };
         let worker_state = state.clone();
@@ -136,10 +162,13 @@ impl Service {
                     favorite_only: false,
                     category: ContentCategory::All,
                     group_id: None,
-                    limit: 0,
+                    limit: clipboard_core::HISTORY_PAGE_ROWS as i64,
+                    offset: 0,
                     generation: 0,
                     snapshot_pending: false,
                     events: worker_events,
+                    webdav,
+                    translation,
                 };
                 if let Err(error) = worker.maintain_retention() {
                     worker_feedback.error(format!("执行保留策略失败：{error}"));
@@ -149,11 +178,15 @@ impl Service {
                     worker_feedback.error(format!("清理临时文件失败：{error}"));
                 }
                 let mut retention_checked = std::time::Instant::now();
+                let mut todo_clock = super::todo_clock::TodoClock::new();
                 if let Err(error) = worker.send_groups().and_then(|_| worker.snapshot()) {
                     let _ = worker.events.send_blocking(Event::Error(error.to_string()));
                 }
                 loop {
                     if !stop.load(Ordering::Acquire) {
+                        if let Err(error) = todo_clock.tick(&worker) {
+                            worker_feedback.error(format!("检查待办提醒失败：{error}"));
+                        }
                         if retention_checked.elapsed() >= Duration::from_secs(300) {
                             retention_checked = std::time::Instant::now();
                             if let Err(error) = worker.maintain_retention() {
@@ -161,6 +194,12 @@ impl Service {
                             }
                         }
                         worker_feedback.flush(&worker.events);
+                        if let Err(error) = worker.tick_webdav() {
+                            worker_feedback.error(error.to_string());
+                        }
+                        if let Err(error) = worker.tick_translation() {
+                            worker_feedback.error(error.to_string());
+                        }
                         if let Err(error) = worker.flush_capture_snapshot() {
                             worker_feedback.error(error.to_string());
                         }
@@ -221,6 +260,16 @@ impl Service {
                                     }
                                 }
                                 continue;
+                            }
+                            if matches!(
+                                &command,
+                                Command::AddTodo { .. }
+                                    | Command::UpdateTodo { .. }
+                                    | Command::SetTodoStatus { .. }
+                                    | Command::DeleteTodo(_)
+                                    | Command::SetTodoPreference(_)
+                            ) {
+                                todo_clock.invalidate();
                             }
                             let failure_kind = command.failure_kind();
                             if let Err(error) = worker.handle(command) {

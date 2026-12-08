@@ -1,5 +1,5 @@
+use super::todo_editor::{TodoDraft, TodoEditorSource};
 use super::*;
-use gpui_kit::component::tab::{Tab, TabBar};
 
 pub(super) const CONTEXT: &str = "ContentEditor";
 const EDITOR_WIDTH: f32 = 640.;
@@ -10,6 +10,17 @@ const EDITOR_MIN_HEIGHT: f32 = 280.;
 actions!(content_editor, [SaveContentEditor, CancelContentEditor]);
 
 pub(super) fn bind_keys(cx: &mut App) {
+    // Route ordinary keyboard paste through the same action as the native paste menu.
+    // Keep BlockEditor's explicit paste-as-plain-text shortcut independent.
+    cx.bind_keys([KeyBinding::new(
+        if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        },
+        gpui_kit::component::input::Paste,
+        Some("BlockEditor"),
+    )]);
     cx.bind_keys([
         KeyBinding::new("escape", CancelContentEditor, Some(CONTEXT)),
         KeyBinding::new("ctrl-enter", SaveContentEditor, Some(CONTEXT)),
@@ -22,13 +33,10 @@ pub(super) fn bind_keys(cx: &mut App) {
     ]);
 }
 
-pub(super) fn editor_title(
-    language: LanguagePreference,
-    adding_todo: Option<bool>,
-) -> &'static str {
-    match adding_todo {
-        Some(true) => tr(language, "添加备忘录", "Add memo"),
-        Some(false) => tr(language, "编辑备忘录", "Edit memo"),
+pub(super) fn editor_title(language: LanguagePreference, todo: Option<TodoDraft>) -> &'static str {
+    match todo {
+        Some(TodoDraft::New) => tr(language, "添加待办", "Add TODO"),
+        Some(TodoDraft::Edit(_)) => tr(language, "编辑待办", "Edit TODO"),
         None => tr(language, "编辑内容", "Edit content"),
     }
 }
@@ -44,74 +52,6 @@ pub(super) fn save_shortcut_label() -> &'static str {
     }
 }
 
-pub(super) fn markdown_preview_source(text: &str) -> String {
-    let text = text.replace("\r\n", "\n");
-    let mut out = String::with_capacity(text.len() + text.matches('\n').count() * 2);
-    let mut in_fence = false;
-    let mut lines = text.split('\n').peekable();
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim_start();
-        let fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
-        out.push_str(line);
-        if lines.peek().is_none() {
-            break;
-        }
-        let paragraph = line.is_empty() || lines.peek().is_some_and(|next| next.is_empty());
-        if paragraph || in_fence || fence {
-            out.push('\n');
-        } else {
-            out.push_str("  \n");
-        }
-        if fence {
-            in_fence = !in_fence;
-        }
-    }
-    out
-}
-
-pub(super) fn memo_kind_toggle(
-    adding: bool,
-    kind: Option<MemoKind>,
-    language: LanguagePreference,
-    owner: WeakEntity<ClipboardView>,
-    pending: bool,
-) -> AnyElement {
-    if !adding {
-        return div().into_any_element();
-    }
-    let labels = [tr(language, "待办", "To-do"), tr(language, "笔记", "Note")];
-    TabBar::new("memo-kind")
-        .segmented()
-        .h(px(visual::CONTROL_HEIGHT))
-        .w(px(168.))
-        .selected_index(usize::from(kind == Some(MemoKind::Note)))
-        .children(labels.map(|label| {
-            Tab::new()
-                .label(label)
-                .disabled(pending)
-                .text_size(px(visual::TEXT_SMALL))
-                .aria_label(label)
-                .flex_1()
-        }))
-        .on_click(move |index: &usize, _, cx| {
-            let next = if *index == 0 {
-                MemoKind::Todo
-            } else {
-                MemoKind::Note
-            };
-            let _ = owner.update(cx, |view, cx| {
-                if view.todo_edit_saving || view.editor_discard_open {
-                    return;
-                }
-                if let Some(draft) = view.todo_draft.as_mut().filter(|draft| draft.id.is_none()) {
-                    draft.kind = next;
-                }
-                cx.notify();
-            });
-        })
-        .into_any_element()
-}
-
 pub(super) fn request_standalone_editor_close(
     owner: &WeakEntity<ClipboardView>,
     window: &mut Window,
@@ -119,7 +59,11 @@ pub(super) fn request_standalone_editor_close(
 ) {
     if owner
         .update(cx, |owner, cx| {
-            owner.request_editor_close(false, window, cx)
+            if owner.editor_window == Some(window.window_handle()) {
+                owner.request_editor_close(false, window, cx)
+            } else {
+                !owner.request_close_todo_desk_note(window.window_handle(), cx)
+            }
         })
         .unwrap_or(true)
     {
@@ -128,15 +72,45 @@ pub(super) fn request_standalone_editor_close(
 }
 
 impl ClipboardView {
-    /// 历史面板太小，正文编辑使用可缩放的独立窗口，而不是嵌在面板里的对话框。
-    pub(super) fn open_content_editor(
-        &mut self,
-        id: i64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_editor_window(window, cx, move |view| {
-            view.editor.id == Some(id) && view.editor_window.is_none()
+    pub(super) fn lower_main_for_editor(&mut self, window: &Window) {
+        if let Some(level) = native_window::lower_for_editor(window) {
+            self.editor_main_level = Some(level);
+        }
+    }
+
+    pub(super) fn yield_panel_to_active_editor(&mut self, editor: &Window, cx: &mut Context<Self>) {
+        if self.editor_main_level.is_some() || self.editor_window != Some(editor.window_handle()) {
+            return;
+        }
+        let _ = self.main_window.update(cx, |_, main, _| {
+            if native_window::is_window_shown(main) && !native_window::is_window_minimized(main) {
+                self.lower_main_for_editor(main);
+            }
+        });
+        if self.editor_main_level.is_some() {
+            // Removing TOPMOST can put the panel first in the normal band.
+            native_window::raise_front(editor);
+        }
+    }
+
+    pub(super) fn restore_main_after_editor(&mut self, cx: &mut Context<Self>) {
+        if self.editor_main_level.is_none() {
+            return;
+        }
+        let main = self.main_window;
+        let owner = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = main.update(cx, |_, window, cx| {
+                let _ = owner.update(cx, |view, _| {
+                    if view.editor_window.is_none()
+                        && let Some(level) = view.editor_main_level.take()
+                        && native_window::is_window_shown(window)
+                        && !native_window::is_window_minimized(window)
+                    {
+                        native_window::restore_after_editor(window, level);
+                    }
+                });
+            });
         });
     }
 
@@ -144,33 +118,39 @@ impl ClipboardView {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        still_waiting: impl Fn(&ClipboardView) -> bool + 'static,
+        todo_source: Option<TodoEditorSource>,
     ) {
         let display_id = window.display(cx).map(|display| display.id());
         let bounds = Bounds::centered(display_id, size(px(EDITOR_WIDTH), px(EDITOR_HEIGHT)), cx);
         let theme = self.theme;
         let language = self.language;
-        let adding_todo = self.todo_draft.as_ref().map(|draft| draft.id.is_none());
+        let todo = self.todo_draft;
+        let generation = self.editor.generation;
+        let title = editor_title(language, todo);
         let window_effect = self.window_effect.value;
-        let main_window = window.window_handle();
+        let main_window = self.main_window;
         let owner = cx.weak_entity();
         cx.defer(move |cx| {
             let Some(owner_entity) = owner.upgrade() else {
                 return;
             };
-            let still_waiting = owner_entity.update(cx, |view, _| still_waiting(view));
-            if !still_waiting {
+            let view = owner_entity.read(cx);
+            let current = match todo {
+                Some(draft) => view.todo_draft == Some(draft),
+                None => view.editor.generation == generation && view.editor_source_hash.is_some(),
+            };
+            if !current || view.editor_window.is_some() {
                 return;
             }
             // Panel is topmost and non-activating; drop that before the editor exists.
-            let _ = main_window.update(cx, |_, window, _| {
-                native_window::release_above(window);
+            let _ = main_window.update(cx, |_, window, cx| {
+                owner_entity.update(cx, |view, _| view.lower_main_for_editor(window));
             });
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 display_id,
                 titlebar: Some(TitlebarOptions {
-                    title: Some(editor_title(language, adding_todo).into()),
+                    title: Some(title.into()),
                     ..TitleBar::title_bar_options()
                 }),
                 window_min_size: Some(size(px(EDITOR_MIN_WIDTH), px(EDITOR_MIN_HEIGHT))),
@@ -179,17 +159,20 @@ impl ClipboardView {
                 app_id: Some("com.aslant.ElegantClipboard.editor".into()),
                 ..TitleBar::window_options()
             };
-            let editor_owner = owner.clone();
-            let close_owner = owner.clone();
+            let editor_owner = owner_entity.clone();
             let opened = gpui_kit::open_window(options, cx, move |window, cx| {
                 apply_theme(theme, window, cx);
                 acrylic::init_window_effect(window_effect, window, cx);
-                window.set_window_title(editor_title(language, adding_todo));
-                window.on_window_should_close(cx, move |window, cx| {
-                    request_standalone_editor_close(&close_owner, window, cx);
-                    false
-                });
-                cx.new(|cx| content_editor::ContentEditorWindow::new(editor_owner, window, cx))
+                window.set_window_title(title);
+                cx.new(|cx| {
+                    content_editor::ContentEditorWindow::new(
+                        &editor_owner,
+                        todo.zip(todo_source),
+                        false,
+                        window,
+                        cx,
+                    )
+                })
             });
             let handle = owner_entity.update(cx, |owner, cx| {
                 let handle = match opened {
@@ -199,6 +182,7 @@ impl ClipboardView {
                     }
                     Err(error) => {
                         owner.fail_content_editor_open(error, cx);
+                        owner.restore_main_after_editor(cx);
                         None
                     }
                 };
@@ -214,12 +198,17 @@ impl ClipboardView {
         });
     }
 
-    pub(super) fn close_content_editor_from_window(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(super) fn close_content_editor_from_window(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.editor_pending() || self.todo_edit_saving {
             return false;
         }
-        self.editor_window = None;
-        self.release_editor_session();
+        if self.request_close_todo_desk_note(window.window_handle(), cx) {
+            return false;
+        }
         let focus = self.list_focus.clone();
         let main = self.main_window;
         cx.defer(move |cx| {

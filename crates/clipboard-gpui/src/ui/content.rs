@@ -6,6 +6,10 @@ impl ClipboardView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        #[cfg(any(windows, target_os = "linux"))]
+        if !self.panel_keyboard_capture.value {
+            self.sync_panel_keyboard_scope(window, cx);
+        }
         if self.legacy_migration_visible() {
             self.favorite_drop.bounds.set(None);
             native_window::set_click_activate_bounds(window, None);
@@ -35,8 +39,25 @@ impl ClipboardView {
                 this.dismiss_or_hide(window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                // X11/Windows can focus the search control without taking native focus.
+                #[cfg(windows)]
+                this.focus_search(window, cx);
+                #[cfg(target_os = "linux")]
+                if this.key_interceptor.is_some() {
+                    this.focus_search(window, cx);
+                    return;
+                }
+                #[cfg(not(windows))]
                 this.focus_search_for_input(window, cx);
             }))
+            .map(|root| {
+                #[cfg(any(windows, target_os = "linux"))]
+                let root =
+                    root.on_action(cx.listener(|this, _: &ActivateSearchInput, window, cx| {
+                        this.focus_search_for_input(window, cx);
+                    }));
+                root
+            })
             .child(if let Some(height) = height {
                 chrome
                     .cached(StyleRefinement::default().w_full().h(height))
@@ -85,15 +106,34 @@ impl ClipboardView {
                                     this.focus_first_history_item(window, cx);
                                 },
                             ))
-                            // Run after Kit places the caret. Its frame can take focus
-                            // without focusing the editor when an addon is clicked.
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                                    this.focus_search_for_input(window, cx);
-                                }),
-                            )
+                            .when(cfg!(windows), |container| {
+                                container.capture_any_mouse_down(cx.listener(
+                                    |_, event: &MouseDownEvent, window, cx| {
+                                        if event.button == MouseButton::Left {
+                                            // Preserve Kit's own caret placement, even when it
+                                            // consumes the press before the bubble phase.
+                                            cx.defer_in(window, Self::focus_search_for_input);
+                                        }
+                                    },
+                                ))
+                            })
+                            .when(!cfg!(windows), |container| {
+                                container.on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                                        this.focus_search_for_input(window, cx);
+                                    }),
+                                )
+                            })
                             .child(Styled::h(search, px(visual::CONTROL_HEIGHT)))
+                            .map(|container| {
+                                #[cfg(any(windows, target_os = "linux"))]
+                                let container = container
+                                    .when(self.key_interceptor.is_some(), |container| {
+                                        container.child(self.passive_search_caret())
+                                    });
+                                container
+                            })
                             .child(
                                 canvas(
                                     |bounds, window, _| {

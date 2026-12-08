@@ -11,15 +11,19 @@ use std::{thread, time::Duration};
 
 mod appearance;
 mod capture;
+mod clearing;
 mod clipboard;
 mod data;
 mod delivery;
 mod groups;
 mod history;
 mod lifecycle;
+mod pins;
 mod preferences;
 mod preview;
 mod search;
+mod todos;
+mod translation;
 
 fn next_snapshot(events: &async_channel::Receiver<Event>, generation: u64) -> Vec<ClipboardItem> {
     wait_for(

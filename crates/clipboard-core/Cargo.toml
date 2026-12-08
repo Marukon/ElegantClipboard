@@ -2,7 +2,6 @@
 name = "clipboard-core"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -10,6 +9,7 @@ anyhow.workspace = true
 base64.workspace = true
 blake3.workspace = true
 html5ever.workspace = true
+markdown.workspace = true
 parking_lot.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
@@ -18,3 +18,6 @@ tempfile.workspace = true
 tracing.workspace = true
 zip.workspace = true
 zstd.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }

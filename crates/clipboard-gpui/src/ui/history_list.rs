@@ -190,17 +190,42 @@ impl ClipboardView {
                 )
             })
             .when(!self.history.items.is_empty(), |container| {
+                let owner = cx.entity().downgrade();
                 container.child(
                     div()
                         .relative()
                         .size_full()
+                        .child(
+                            canvas(
+                                |bounds, window, _| {
+                                    window.insert_hitbox(bounds, HitboxBehavior::Normal).id
+                                },
+                                move |_, hitbox, window, _| {
+                                    window.on_mouse_event(
+                                        move |event: &ScrollEvent, phase, window, cx| {
+                                            if phase != DispatchPhase::Capture
+                                                || event.modifiers.control
+                                                || !hitbox.should_handle_scroll(window)
+                                            {
+                                                return;
+                                            }
+                                            let _ = owner.update(cx, |this, cx| {
+                                                this.handle_history_scroll_wheel(event, window, cx);
+                                            });
+                                        },
+                                    );
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
                         .child(
                             v_virtual_list(
                                 cx.entity().clone(),
                                 "history-virtual-list",
                                 self.row_sizes.clone(),
                                 |this, visible, window, cx| {
-                                    this.update_image_visible_range(visible.clone(), window, cx);
+                                    this.update_history_visible_range(visible.clone(), window, cx);
                                     visible
                                         .map(|index| this.render_row(index, window, cx))
                                         .collect()
@@ -230,7 +255,6 @@ impl ClipboardView {
                         .on_scroll(cx.listener(|this, _, _, cx| {
                             this.scroll_to_top_task = None;
                             this.close_hover_preview("history_scrolled", cx);
-                            cx.notify();
                         }))
                         .when(
                             show_history_scroll_to_top(
