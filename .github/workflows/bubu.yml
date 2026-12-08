@@ -8,12 +8,16 @@ on:
     branches: [gpui]
   workflow_dispatch:
     inputs:
-      strict_checks:
-        description: Fail the job if upstream lint/test checks fail
+      run_tests:
+        description: Run workspace tests and clipboard smoke test
         type: boolean
         default: false
-      skip_tests:
-        description: Skip workspace tests and clipboard smoke test
+      upload_artifacts:
+        description: Upload Windows package and diagnostic log artifacts
+        type: boolean
+        default: false
+      strict_checks:
+        description: Fail the job if upstream lint/test checks fail
         type: boolean
         default: false
 
@@ -79,7 +83,7 @@ jobs:
 
       - name: Tests
         id: tests
-        if: ${{ !inputs.skip_tests }}
+        if: ${{ inputs.run_tests }}
         continue-on-error: true
         timeout-minutes: 15
         run: |
@@ -88,7 +92,7 @@ jobs:
 
       - name: Isolated Windows clipboard roundtrip
         id: clipboard_smoke
-        if: ${{ !inputs.skip_tests }}
+        if: ${{ inputs.run_tests }}
         continue-on-error: true
         timeout-minutes: 8
         run: |
@@ -182,6 +186,7 @@ jobs:
           ./scripts/run-ci-command.ps1 -LogName windows-startup -Program pwsh -CommandArgs @('-NoProfile', '-File', './scripts/smoke-gpui-windows-package.ps1', '-Archive', $archive.FullName, '-Executable', './target/release/ElegantClipboard.exe')
 
       - name: Upload Windows package
+        if: ${{ inputs.upload_artifacts }}
         uses: actions/upload-artifact@v7.0.2
         with:
           name: package-windows-x64
@@ -192,7 +197,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload Windows diagnostics
-        if: always()
+        if: ${{ always() && inputs.upload_artifacts }}
         uses: actions/upload-artifact@v7.0.2
         with:
           name: quality-logs-windows
@@ -203,6 +208,7 @@ jobs:
         if: always()
         env:
           STRICT_CHECKS: ${{ inputs.strict_checks }}
+          UPLOAD_ARTIFACTS: ${{ inputs.upload_artifacts }}
           OUTCOME_SOURCE_SIZE: ${{ steps.source_size.outcome }}
           OUTCOME_FORMAT: ${{ steps.format.outcome }}
           OUTCOME_CHECK: ${{ steps.check.outcome }}
@@ -240,7 +246,12 @@ jobs:
             Write-Output "::warning::Non-blocking upstream checks failed: $names"
             $summary.Add('')
             $summary.Add('> [!WARNING]')
-            $summary.Add(('> Non-blocking checks failed: {0}. See `quality-logs-windows` artifact for details.' -f $names))
+            $detailHint = if ($env:UPLOAD_ARTIFACTS -eq 'true') {
+              'See `quality-logs-windows` artifact for details.'
+            } else {
+              'Check step logs (or dispatch with `upload_artifacts=true`) for details.'
+            }
+            $summary.Add(('> Non-blocking checks failed: {0}. {1}' -f $names, $detailHint))
           }
 
           if ($env:OUTCOME_TESTS -eq 'failure' -and (Test-Path -LiteralPath 'target/ci-logs/tests.log' -PathType Leaf)) {
