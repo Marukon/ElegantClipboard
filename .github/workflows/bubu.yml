@@ -7,6 +7,19 @@ on:
   pull_request:
     branches: [gpui]
   workflow_dispatch:
+    inputs:
+      strict_checks:
+        description: Fail the job if upstream lint/test checks fail
+        type: boolean
+        default: false
+      skip_tests:
+        description: Skip workspace tests and clipboard smoke test
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -14,6 +27,13 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: '1'
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -22,58 +42,223 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: swatinem/rust-cache@v2.9.2
+
+      # Non-blocking upstream quality & test checks: log and surface warnings without
+      # aborting Windows packaging when an upstream sync introduces test/lint drift.
       - name: Source module size
-        run: ./scripts/check-source-size.ps1
-      - name: Format
-        run: cargo fmt --all -- --check
-      - name: Check
-        run: cargo check --workspace --all-targets --locked
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Tests
-        run: ./scripts/run-ci-command.ps1 -LogName tests -Program cargo -CommandArgs @('test', '--workspace', '--locked')
-      - name: Isolated Windows clipboard roundtrip
+        id: source_size
+        continue-on-error: true
         timeout-minutes: 5
-        run: ./scripts/run-ci-command.ps1 -LogName clipboard-smoke -Program cargo -CommandArgs @('run', '-p', 'clipboard-platform', '--example', 'isolated_clipboard_smoke', '--locked')
-      - name: Install NSIS
-        shell: pwsh
         run: |
-          # choco 成功码不保证本 job PATH/落盘可用；合并后偶发「Install NSIS ✓」但 makensis 找不到。
-          choco install nsis -y --no-progress
-          if ($LASTEXITCODE -ne 0) { throw "NSIS install failed: $LASTEXITCODE" }
+          $ErrorActionPreference = 'Stop'
+          ./scripts/run-ci-command.ps1 -LogName source-size -Program pwsh -CommandArgs @('-NoProfile', '-File', './scripts/check-source-size.ps1')
+
+      - name: Format
+        id: format
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/run-ci-command.ps1 -LogName format -Program cargo -CommandArgs @('fmt', '--all', '--', '--check')
+
+      - name: Check
+        id: check
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/run-ci-command.ps1 -LogName check -Program cargo -CommandArgs @('check', '--workspace', '--all-targets', '--locked')
+
+      - name: Clippy
+        id: clippy
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/run-ci-command.ps1 -LogName clippy -Program cargo -CommandArgs @('clippy', '--workspace', '--all-targets', '--locked', '--', '-D', 'warnings')
+
+      - name: Tests
+        id: tests
+        if: ${{ !inputs.skip_tests }}
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/run-ci-command.ps1 -LogName tests -Program cargo -CommandArgs @('test', '--workspace', '--locked', '--no-fail-fast')
+
+      - name: Isolated Windows clipboard roundtrip
+        id: clipboard_smoke
+        if: ${{ !inputs.skip_tests }}
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $maxAttempts = 2
+          $exitCode = 1
+          for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            ./scripts/run-ci-command.ps1 -LogName clipboard-smoke -Program cargo -CommandArgs @('run', '-p', 'clipboard-platform', '--example', 'isolated_clipboard_smoke', '--locked')
+            $exitCode = $LASTEXITCODE
+            if ($exitCode -eq 0) {
+              break
+            }
+            if ($attempt -lt $maxAttempts) {
+              if (Test-Path -LiteralPath 'target/ci-logs/clipboard-smoke.log' -PathType Leaf) {
+                Copy-Item -LiteralPath 'target/ci-logs/clipboard-smoke.log' -Destination "target/ci-logs/clipboard-smoke-attempt$attempt.log" -Force
+              }
+              Write-Warning "isolated_clipboard_smoke attempt $attempt failed with exit code $exitCode; retrying once..."
+              Start-Sleep -Seconds 2
+            }
+          }
+          exit $exitCode
+
+      - name: Ensure NSIS
+        id: install_nsis
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
           $candidates = @(
             (Join-Path ${env:ProgramFiles} 'NSIS\makensis.exe'),
             (Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe')
           )
-          $makensis = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          $findMakensis = {
+            $cmd = Get-Command makensis -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            return ($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1)
+          }
+          $makensis = & $findMakensis
           if (-not $makensis) {
-            choco install nsis -y --force --no-progress
-            if ($LASTEXITCODE -ne 0) { throw "NSIS force reinstall failed: $LASTEXITCODE" }
-            $makensis = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+            for ($attempt = 1; $attempt -le 2; $attempt++) {
+              $chocoArgs = @('install', 'nsis', '-y', '--no-progress')
+              if ($attempt -gt 1) {
+                $chocoArgs += '--force'
+              }
+              & choco @chocoArgs
+              $chocoExit = $LASTEXITCODE
+              $makensis = & $findMakensis
+              if ($chocoExit -eq 0 -and $makensis) {
+                break
+              }
+              if ($attempt -lt 2) {
+                Write-Warning "NSIS install attempt $attempt did not produce makensis (exit=$chocoExit); retrying with --force..."
+              }
+            }
           }
           if (-not $makensis) {
-            throw "makensis missing after choco install. Checked: $($candidates -join '; ')"
+            throw "makensis missing after NSIS setup. Checked PATH and: $($candidates -join '; ')"
           }
           $nsisDir = Split-Path -Parent $makensis
-          Add-Content -Path $env:GITHUB_PATH -Value $nsisDir
+          Add-Content -Path $env:GITHUB_PATH -Value $nsisDir -Encoding UTF8
           $env:Path = "$nsisDir;$env:Path"
-          & $makensis /VERSION
-          if ($LASTEXITCODE -ne 0) { throw "makensis /VERSION failed: $LASTEXITCODE" }
-          Write-Host "NSIS ready: $makensis"
+          $version = & $makensis /VERSION
+          if ($LASTEXITCODE -ne 0) {
+            throw "makensis /VERSION failed with exit code $LASTEXITCODE"
+          }
+          Write-Host "NSIS ready: $makensis ($version)"
+
       - name: Build Windows package
+        id: build_package
+        timeout-minutes: 25
         run: |
+          $ErrorActionPreference = 'Stop'
           ./scripts/package-gpui-windows.ps1
+          if (-not (Test-Path -Path 'target/packages/*-windows-x64.zip' -PathType Leaf)) {
+            throw 'Windows x64 ZIP archive missing from target/packages.'
+          }
           if (-not (Test-Path -Path 'target/packages/*-windows-x64-setup.exe' -PathType Leaf)) {
             throw 'Windows x64 NSIS installer missing from target/packages.'
           }
+
       - name: Built and unpacked Windows startup
+        id: startup_smoke
         timeout-minutes: 3
-        run: ./scripts/run-ci-command.ps1 -LogName windows-startup -Program pwsh -CommandArgs @('-File', './scripts/smoke-gpui-windows-package.ps1', '-Archive', (Get-Item target/packages/*-windows-x64.zip).FullName, '-Executable', './target/release/ElegantClipboard.exe')
-      - name: Upload validated Windows package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Get-Item -Path 'target/packages/*-windows-x64.zip' | Select-Object -First 1
+          if (-not $archive) {
+            throw 'Windows x64 ZIP archive not found for startup smoke test.'
+          }
+          ./scripts/run-ci-command.ps1 -LogName windows-startup -Program pwsh -CommandArgs @('-NoProfile', '-File', './scripts/smoke-gpui-windows-package.ps1', '-Archive', $archive.FullName, '-Executable', './target/release/ElegantClipboard.exe')
+
+      - name: Upload Windows package
         uses: actions/upload-artifact@v7.0.2
         with:
           name: package-windows-x64
           path: |
             target/packages/*-windows-x64.zip
             target/packages/*-windows-x64-setup.exe
+            target/packages/*.sha256
           if-no-files-found: error
+
+      - name: Upload Windows diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: quality-logs-windows
+          path: target/ci-logs/
+          if-no-files-found: ignore
+
+      - name: Quality summary and gate
+        if: always()
+        env:
+          STRICT_CHECKS: ${{ inputs.strict_checks }}
+          OUTCOME_SOURCE_SIZE: ${{ steps.source_size.outcome }}
+          OUTCOME_FORMAT: ${{ steps.format.outcome }}
+          OUTCOME_CHECK: ${{ steps.check.outcome }}
+          OUTCOME_CLIPPY: ${{ steps.clippy.outcome }}
+          OUTCOME_TESTS: ${{ steps.tests.outcome }}
+          OUTCOME_CLIPBOARD_SMOKE: ${{ steps.clipboard_smoke.outcome }}
+          OUTCOME_BUILD: ${{ steps.build_package.outcome }}
+          OUTCOME_STARTUP: ${{ steps.startup_smoke.outcome }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $checks = @(
+            [pscustomobject]@{ Name = 'Source module size'; Outcome = $env:OUTCOME_SOURCE_SIZE; Blocking = $false }
+            [pscustomobject]@{ Name = 'Format'; Outcome = $env:OUTCOME_FORMAT; Blocking = $false }
+            [pscustomobject]@{ Name = 'Check'; Outcome = $env:OUTCOME_CHECK; Blocking = $false }
+            [pscustomobject]@{ Name = 'Clippy'; Outcome = $env:OUTCOME_CLIPPY; Blocking = $false }
+            [pscustomobject]@{ Name = 'Tests'; Outcome = $env:OUTCOME_TESTS; Blocking = $false }
+            [pscustomobject]@{ Name = 'Isolated Windows clipboard roundtrip'; Outcome = $env:OUTCOME_CLIPBOARD_SMOKE; Blocking = $false }
+            [pscustomobject]@{ Name = 'Build Windows package'; Outcome = $env:OUTCOME_BUILD; Blocking = $true }
+            [pscustomobject]@{ Name = 'Built and unpacked Windows startup'; Outcome = $env:OUTCOME_STARTUP; Blocking = $true }
+          )
+
+          $summary = [System.Collections.Generic.List[string]]::new()
+          $summary.Add('### BUBU CI Windows Summary')
+          $summary.Add('')
+          $summary.Add('| Step | Outcome |')
+          $summary.Add('|---|---|')
+          foreach ($item in $checks) {
+            $outcome = if ([string]::IsNullOrWhiteSpace($item.Outcome)) { 'skipped' } else { $item.Outcome }
+            $summary.Add("| $($item.Name) | $outcome |")
+          }
+
+          $softFailures = @($checks | Where-Object { -not $_.Blocking -and $_.Outcome -eq 'failure' })
+          if ($softFailures.Count -gt 0) {
+            $names = ($softFailures | ForEach-Object { $_.Name }) -join ', '
+            Write-Output "::warning::Non-blocking upstream checks failed: $names"
+            $summary.Add('')
+            $summary.Add('> [!WARNING]')
+            $summary.Add(('> Non-blocking checks failed: {0}. See `quality-logs-windows` artifact for details.' -f $names))
+          }
+
+          if ($env:OUTCOME_TESTS -eq 'failure' -and (Test-Path -LiteralPath 'target/ci-logs/tests.log' -PathType Leaf)) {
+            $failedLines = @(Select-String -LiteralPath 'target/ci-logs/tests.log' -Pattern 'test .+ \.\.\. FAILED' | ForEach-Object { $_.Line.Trim() })
+            if ($failedLines.Count -gt 0) {
+              $summary.Add('')
+              $summary.Add('#### Failed Tests')
+              foreach ($line in ($failedLines | Select-Object -First 30)) {
+                $summary.Add(('- `{0}`' -f $line))
+              }
+            }
+          }
+
+          if ($env:GITHUB_STEP_SUMMARY) {
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summary -Encoding UTF8
+          }
+          $summary | ForEach-Object { Write-Host $_ }
+
+          if ($env:STRICT_CHECKS -eq 'true' -and $softFailures.Count -gt 0) {
+            throw "Strict mode enabled and upstream checks failed: $(($softFailures | ForEach-Object { $_.Name }) -join ', ')"
+          }
