@@ -1,0 +1,184 @@
+use super::settings_common::owner_state;
+use super::*;
+use gpui_kit::component::{
+    Size,
+    form::{Field, Form},
+    radio::{Radio, RadioGroup},
+    setting::{AnySettingField, RenderOptions, SettingField, SettingItem},
+};
+
+pub(super) type SettingLabel = (&'static str, &'static str);
+
+pub(super) const PROXY_URL_EXAMPLE: &str = "http://127.0.0.1:7890";
+
+impl SettingsWindowView {
+    pub(super) fn setting(
+        &self,
+        (zh, en): SettingLabel,
+        field: impl AnySettingField + 'static,
+    ) -> SettingItem {
+        SettingItem::new(tr(self.language, zh, en), field).keywords([tr(self.language, en, zh)])
+    }
+
+    pub(super) fn setting_action<E: IntoElement>(
+        &self,
+        (zh, en): SettingLabel,
+        render: impl Fn(&RenderOptions, &mut Window, &mut App) -> E + 'static,
+    ) -> SettingItem {
+        SettingItem::render(move |options, window, cx| {
+            settings_actions().child(render(options, window, cx))
+        })
+        .keywords([zh, en])
+    }
+
+    pub(super) fn owner_switch(
+        &self,
+        get: impl Fn(&ClipboardView) -> bool + 'static,
+        apply: impl Fn(&mut ClipboardView, bool, &mut Context<ClipboardView>) + 'static,
+    ) -> SettingField<bool> {
+        let owner = self.owner.clone();
+        SettingField::switch(
+            move |cx| owner_state(&owner, cx).is_some_and(&get),
+            self.update_owner(apply),
+        )
+    }
+
+    pub(super) fn update_owner<T: 'static>(
+        &self,
+        apply: impl Fn(&mut ClipboardView, T, &mut Context<ClipboardView>) + 'static,
+    ) -> impl Fn(T, &mut App) + 'static {
+        let owner = self.owner.clone();
+        move |value, cx| {
+            let _ = owner.update(cx, |owner, cx| apply(owner, value, cx));
+        }
+    }
+}
+
+/// A row of actions only as tall and wide as its buttons. Do not stretch it:
+/// a full-width `justify_end` row leaves a blank panel beside each button.
+pub(super) fn settings_actions() -> Div {
+    div().flex().flex_wrap().items_center().gap_2()
+}
+
+// Use the space inside the group, not Kit's 480 px page breakpoint. The
+// percentage keeps a third column from fitting even in a maximized window.
+fn paired_column<T: Styled>(item: T) -> T {
+    item.flex_1()
+        .flex_basis(relative(0.4))
+        .min_w(px(300.))
+        // A tile's grid height (100%) would span every wrapped row.
+        .h_auto()
+        .self_stretch()
+}
+
+pub(super) fn paired_columns<T: Styled + IntoElement>(items: impl IntoIterator<Item = T>) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .w_full()
+        .gap_2()
+        .children(items.into_iter().map(paired_column))
+}
+
+pub(super) fn settings_field() -> Field {
+    paired_column(Field::new())
+}
+
+pub(super) fn settings_form(options: &RenderOptions) -> Form {
+    Form::vertical()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .with_size(options.size())
+        .min_w_0()
+        .gap_x_4()
+        .gap_y_3()
+}
+
+pub(super) fn radio_group<T: Copy + PartialEq + 'static, const N: usize>(
+    id: impl Into<ElementId>,
+    choices: [(T, Radio); N],
+    current: T,
+    apply: impl Fn(T, &mut App) + 'static,
+) -> RadioGroup {
+    let values = choices.each_ref().map(|(value, _)| *value);
+    RadioGroup::horizontal(id)
+        .w_full()
+        .min_w_0()
+        .flex_none()
+        .selected_index(values.iter().position(|&value| value == current))
+        .children(choices.map(|(_, radio)| radio))
+        .on_change(move |&index, _, cx| {
+            let value = values[index];
+            if value != current {
+                apply(value, cx);
+            }
+        })
+}
+
+pub(super) fn labeled_radios<T: Copy + PartialEq + 'static, const N: usize>(
+    id: &'static str,
+    choices: [(T, &'static str); N],
+    current: T,
+    size: Size,
+    apply: impl Fn(T, &mut App) + 'static,
+) -> RadioGroup {
+    radio_group(
+        id,
+        choices.map(|(value, label)| (value, Radio::new(label).label(label).with_size(size))),
+        current,
+        apply,
+    )
+}
+
+pub(super) fn choice_field<T: Copy + PartialEq + 'static, const N: usize>(
+    choices: [(T, &'static str); N],
+    current: T,
+    apply: impl Fn(T, &mut App) + 'static,
+) -> SettingField<SharedString> {
+    radio_field(
+        choices.map(|(value, label)| (value, label, false)),
+        current,
+        apply,
+    )
+}
+
+pub(super) fn radio_field<T: Copy + PartialEq + 'static, const N: usize>(
+    choices: [(T, &'static str, bool); N],
+    current: T,
+    apply: impl Fn(T, &mut App) + 'static,
+) -> SettingField<SharedString> {
+    let apply = Rc::new(apply);
+    SettingField::render(move |options, _, _| {
+        let apply = apply.clone();
+        let id = SharedString::from(format!(
+            "settings-choice-{}-{}-{}",
+            options.page_ix(),
+            options.group_ix(),
+            options.item_ix(),
+        ));
+        radio_group(
+            id,
+            choices.map(|(value, label, disabled)| {
+                (
+                    value,
+                    Radio::new(label)
+                        .label(label)
+                        .with_size(options.size())
+                        .disabled(disabled),
+                )
+            }),
+            current,
+            move |value, cx| apply(value, cx),
+        )
+        .disabled(options.is_disabled())
+    })
+}
+
+pub(super) fn add_setting_keywords(mut item: SettingItem, terms: &[&'static str]) -> SettingItem {
+    let keywords = match &mut item {
+        SettingItem::Item { keywords, .. } | SettingItem::Element { keywords, .. } => keywords,
+    };
+    keywords.extend(terms.iter().copied().map(SharedString::from));
+    item
+}

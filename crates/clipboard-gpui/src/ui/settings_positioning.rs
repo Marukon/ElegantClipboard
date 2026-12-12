@@ -1,73 +1,92 @@
-use super::settings_common::{owner_state, settings_stack};
+use super::settings_common::owner_state;
+use super::settings_fields::radio_group;
+use super::settings_kit::choice_card;
 use super::*;
+use gpui_kit::component::setting::SettingItem;
 
 impl SettingsWindowView {
-    pub(super) fn settings_positioning_content(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn settings_positioning_items(&self, cx: &App) -> Vec<SettingItem> {
         let Some(state) = owner_state(&self.owner, cx) else {
-            return div().into_any_element();
+            return Vec::new();
         };
-        let language = state.language;
-        let window_position = state.window_position.value;
+        let language = self.language;
         let reason = crate::capabilities::positioning_unavailable_reason(language);
         let pending = state.window_position.pending;
-        let choices = [
-            WindowPositionPreference::FollowCursor,
-            WindowPositionPreference::ScreenCenter,
-            WindowPositionPreference::FixedPosition,
-        ];
-        let labels = [
-            tr(language, "跟随光标", "Follow cursor"),
-            tr(language, "当前屏幕居中", "Center on screen"),
-            tr(language, "保持位置", "Keep position"),
-        ];
+        let current = state.window_position.value;
         let owner = self.owner.clone();
-        settings_stack()
-            .child(
-                TabBar::new("settings-window-position-tabs")
-                    .large()
-                    .h(px(visual::CONTROL_HEIGHT_LARGE))
-                    .segmented()
-                    .w_full()
-                    .min_w_0()
-                    .last_empty_space(div().w_0())
-                    .selected_index(
-                        choices
-                            .iter()
-                            .position(|choice| *choice == window_position)
-                            .unwrap_or(0),
-                    )
-                    .children(choices.iter().zip(labels).map(|(choice, label)| {
-                        Tab::new()
-                            .label(label)
-                            .text_size(px(visual::TEXT_BODY))
-                            .flex_1()
-                            .disabled(
+        let choices = [
+            (
+                WindowPositionPreference::FollowCursor,
+                ("跟随光标", "Follow cursor"),
+                (
+                    "在光标所在的屏幕唤出",
+                    "Opens on the screen under the cursor",
+                ),
+            ),
+            (
+                WindowPositionPreference::ScreenCenter,
+                ("当前屏幕居中", "Center on screen"),
+                ("在当前屏幕正中唤出", "Opens centered on the current screen"),
+            ),
+            (
+                WindowPositionPreference::FixedPosition,
+                ("保持位置", "Keep position"),
+                (
+                    "沿用上次关闭窗口时的位置",
+                    "Reuses the last window position",
+                ),
+            ),
+        ];
+        let mut items = vec![
+            SettingItem::render(move |options, _, cx| {
+                let owner = owner.clone();
+                radio_group(
+                    "settings-position",
+                    choices.map(|(value, (zh, en), _)| {
+                        (
+                            value,
+                            choice_card(
+                                tr(language, zh, en),
+                                current == value,
                                 pending
                                     || (reason.is_some()
-                                        && *choice != WindowPositionPreference::FixedPosition),
-                            )
-                    }))
-                    .on_click(move |index: &usize, _, cx| {
-                        let Some(&preference) = choices.get(*index) else {
-                            return;
-                        };
-                        if pending
-                            || (reason.is_some()
-                                && preference != WindowPositionPreference::FixedPosition)
-                        {
-                            return;
-                        }
-                        let _ = owner.update(cx, |owner, cx| {
-                            if owner.send(Command::SetWindowPosition(preference), cx) {
-                                owner.window_position.pending = true;
-                                cx.notify();
-                            }
-                        });
+                                        && value != WindowPositionPreference::FixedPosition),
+                                options.size(),
+                                cx,
+                            ),
+                        )
                     }),
-            )
-            .when_some(reason, |panel, reason| {
-                panel.child(Alert::warning("position-capability", reason).small())
+                    current,
+                    move |value, cx| {
+                        let _ = owner.update(cx, |owner, cx| {
+                            owner.save_pending(
+                                |owner| &mut owner.window_position,
+                                true,
+                                value,
+                                Command::SetWindowPosition,
+                                cx,
+                            );
+                        });
+                    },
+                )
             })
-            .into_any_element()
+            .keywords(
+                choices
+                    .into_iter()
+                    .flat_map(|(_, (zh, en), (detail_zh, detail_en))| {
+                        [zh, en, detail_zh, detail_en]
+                    })
+                    .chain(["唤出位置", "Open at"]),
+            ),
+        ];
+        if let Some(reason) = reason {
+            items.push(
+                SettingItem::render(move |_, _, _| {
+                    Alert::warning("position-capability", reason).small()
+                })
+                .keywords(["唤出位置", "Open at"]),
+            );
+        }
+        items
     }
 }

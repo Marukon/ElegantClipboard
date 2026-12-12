@@ -1,28 +1,29 @@
 mod actions;
 
-use super::settings_common::{
-    settings_column_field, settings_columns, settings_description, settings_field, settings_inline,
-    settings_number_field, settings_stack, settings_toggle,
+use super::settings_common::owner_state;
+use super::settings_fields::{
+    PROXY_URL_EXAMPLE, SettingLabel, paired_columns, radio_field, settings_field, settings_form,
 };
+use super::settings_kit::{checkbox_tile, settings_grid, stat_tile, tiles_item};
 use super::*;
+use chrono::{DateTime, Local};
 use clipboard_core::webdav::SyncSelection;
 use clipboard_platform::{
     http_proxy::ProxyMode,
     webdav::{WebDavAction, WebDavConfig, WebDavConnection},
 };
 use gpui_kit::component::{
-    checkbox::Checkbox,
     input::{InputContentType, NumberInput},
-    switch::Switch,
+    setting::{SettingField, SettingItem},
 };
 use std::borrow::Cow;
 
 #[derive(Clone, Copy)]
 enum Field {
     Url,
+    RemoteDir,
     Username,
     Password,
-    RemoteDir,
     ProxyUrl,
     ImageLimit,
     FileLimit,
@@ -32,25 +33,36 @@ enum Field {
 impl Field {
     const ALL: [Self; 8] = [
         Self::Url,
+        Self::RemoteDir,
         Self::Username,
         Self::Password,
-        Self::RemoteDir,
         Self::ProxyUrl,
         Self::ImageLimit,
         Self::FileLimit,
         Self::Interval,
     ];
 
-    fn label(self, language: LanguagePreference) -> &'static str {
+    fn label(self) -> SettingLabel {
         match self {
-            Self::Url => tr(language, "服务器 URL", "Server URL"),
-            Self::Username => tr(language, "用户名", "Username"),
-            Self::Password => tr(language, "密码", "Password"),
-            Self::RemoteDir => tr(language, "远程目录", "Remote directory"),
-            Self::ProxyUrl => tr(language, "代理 URL", "Proxy URL"),
-            Self::ImageLimit => tr(language, "图片大小上限 (KiB)", "Image size limit (KiB)"),
-            Self::FileLimit => tr(language, "文件大小上限 (KiB)", "File size limit (KiB)"),
-            Self::Interval => tr(language, "上传间隔（秒）", "Upload interval (seconds)"),
+            Self::Url => ("服务器 URL", "Server URL"),
+            Self::RemoteDir => ("远程目录", "Remote directory"),
+            Self::Username => ("用户名", "Username"),
+            Self::Password => ("密码", "Password"),
+            Self::ProxyUrl => ("代理 URL", "Proxy URL"),
+            Self::ImageLimit => ("图片大小上限 (KiB)", "Image size limit (KiB)"),
+            Self::FileLimit => ("文件大小上限 (KiB)", "File size limit (KiB)"),
+            Self::Interval => ("上传间隔（秒）", "Upload interval (seconds)"),
+        }
+    }
+
+    fn placeholder(self, language: LanguagePreference) -> &'static str {
+        match self {
+            Self::Url => "https://example.com/dav/",
+            Self::RemoteDir => "/backups/clipboard",
+            Self::Username => "alex@example.com",
+            Self::Password => tr(language, "密码或应用专用密码", "Password or app password"),
+            Self::ProxyUrl => PROXY_URL_EXAMPLE,
+            Self::ImageLimit | Self::FileLimit | Self::Interval => "",
         }
     }
 
@@ -59,21 +71,25 @@ impl Field {
             Self::ImageLimit => Some(config.selection.max_image_kib),
             Self::FileLimit => Some(config.selection.max_file_kib),
             Self::Interval => Some(config.interval_secs),
-            _ => None,
+            Self::Url | Self::RemoteDir | Self::Username | Self::Password | Self::ProxyUrl => None,
         }
     }
 
     fn text(self, config: &WebDavConfig) -> Cow<'_, str> {
-        match self {
-            Self::Url => (&*config.connection.url).into(),
-            Self::Username => (&*config.connection.username).into(),
-            Self::Password => (&*config.connection.password).into(),
-            Self::RemoteDir => (&*config.connection.remote_dir).into(),
-            Self::ProxyUrl => (&*config.connection.proxy_url).into(),
-            _ => self.number(config).unwrap().to_string().into(),
-        }
+        Cow::Borrowed(match self {
+            Self::Url => &config.connection.url,
+            Self::RemoteDir => &config.connection.remote_dir,
+            Self::Username => &config.connection.username,
+            Self::Password => &config.connection.password,
+            Self::ProxyUrl => &config.connection.proxy_url,
+            Self::ImageLimit => return Cow::Owned(config.selection.max_image_kib.to_string()),
+            Self::FileLimit => return Cow::Owned(config.selection.max_file_kib.to_string()),
+            Self::Interval => return Cow::Owned(config.interval_secs.to_string()),
+        })
     }
 }
+
+type SelectionChoice = (SettingLabel, bool, fn(&mut SyncSelection, bool));
 
 #[derive(PartialEq, Eq)]
 struct WebDavOptions {
@@ -108,6 +124,7 @@ impl WebDavForm {
     pub(super) fn new(
         config: &WebDavConfig,
         revision: u64,
+        language: LanguagePreference,
         window: &mut Window,
         cx: &mut Context<SettingsWindowView>,
     ) -> Self {
@@ -115,6 +132,7 @@ impl WebDavForm {
             cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(matches!(field, Field::Password))
+                    .placeholder(field.placeholder(language))
                     .default_value(field.text(config).into_owned())
             })
         });
@@ -135,6 +153,17 @@ impl WebDavForm {
         }
     }
 
+    pub(super) fn sync_language(
+        &self,
+        language: LanguagePreference,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.input(Field::Password).update(cx, |input, cx| {
+            input.set_placeholder(Field::Password.placeholder(language), window, cx);
+        });
+    }
+
     pub(super) fn sync_saved(
         &mut self,
         config: &WebDavConfig,
@@ -145,10 +174,10 @@ impl WebDavForm {
         self.revision = revision;
         self.options = WebDavOptions::from(config);
         self.validation_error = None;
-        for (field, input) in Field::ALL.into_iter().zip(&self.inputs) {
+        for field in Field::ALL {
             let value = field.text(config);
-            if &*input.read(cx).value() != value.as_ref() {
-                input.update(cx, |input, cx| {
+            if self.value(field, cx) != value {
+                self.input(field).update(cx, |input, cx| {
                     input.set_value(value.into_owned(), window, cx)
                 });
             }
@@ -159,8 +188,9 @@ impl WebDavForm {
         &self.inputs[field as usize]
     }
 
-    fn value(&self, field: Field, cx: &App) -> SharedString {
-        self.input(field).read(cx).value()
+    fn value<'a>(&'a self, field: Field, cx: &'a App) -> Cow<'a, str> {
+        // Dirty checks run on every render. Borrow contiguous input instead of copying credentials.
+        self.input(field).read(cx).text().slice(..).into()
     }
 
     fn dirty(&self, config: &WebDavConfig, cx: &App) -> bool {
@@ -170,12 +200,12 @@ impl WebDavForm {
                 if let Some(saved) = field.number(config) {
                     value.trim().parse::<u64>() != Ok(saved)
                 } else {
-                    let value = if matches!(field, Field::Password) {
-                        &*value
+                    let text = if matches!(field, Field::Password) {
+                        value.as_ref()
                     } else {
                         value.trim()
                     };
-                    value != field.text(config).as_ref()
+                    text != field.text(config)
                 }
             })
     }
@@ -236,7 +266,7 @@ impl WebDavForm {
             connection: WebDavConnection {
                 url: url.trim().to_owned(),
                 username: self.value(Field::Username, cx).trim().to_owned(),
-                password: self.value(Field::Password, cx).to_string(),
+                password: self.value(Field::Password, cx).into_owned(),
                 remote_dir: self.value(Field::RemoteDir, cx).trim().to_owned(),
                 proxy: self.options.proxy,
                 proxy_url: proxy_url.trim().to_owned(),
@@ -252,207 +282,329 @@ impl WebDavForm {
 }
 
 impl SettingsWindowView {
-    pub(super) fn settings_webdav_connection(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(state) = settings_common::owner_state(&self.owner, cx) else {
-            return div().into_any_element();
-        };
-        let disabled = state.webdav.saving;
-        let language = self.language;
-        let label = |zh, en| tr(language, zh, en);
-        let form = &self.webdav;
-        let text = |field: Field| {
-            let label = field.label(language);
-            settings_column_field(label).child(
-                Input::new(form.input(field))
-                    .large()
-                    .w_full()
-                    .aria_label(label)
-                    .disabled(disabled)
-                    .when(matches!(field, Field::Password), |input| {
-                        input.content_type(InputContentType::Password)
-                    }),
-            )
-        };
-        let modes = [ProxyMode::System, ProxyMode::None, ProxyMode::Custom];
-        let selected = modes
-            .iter()
-            .position(|&mode| mode == form.options.proxy)
-            .unwrap();
-        settings_stack()
-            .child(
-                settings_toggle(cx, Switch::new("webdav-enabled"))
-                    .label(label("启用 WebDAV 同步", "Enable WebDAV sync"))
-                    .checked(form.options.enabled)
-                    .disabled(disabled)
-                    .on_change(cx.listener(|view, checked, _, cx| {
-                        view.webdav.options.enabled = *checked;
-                        view.webdav.validation_error = None;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                settings_columns()
-                    .children([Field::Url, Field::RemoteDir, Field::Username, Field::Password].map(text)),
-            )
-            .child(
-                settings_field(label("代理模式", "Proxy mode")).child(
-                    TabBar::new("webdav-proxy-mode")
-                        .w_full()
-                        .min_w_0()
-                        .large()
-                        .h(px(visual::CONTROL_HEIGHT_LARGE))
-                        .segmented()
-                        .last_empty_space(div().w_0())
-                        .selected_index(selected)
-                        .on_click(cx.listener(move |view, index: &usize, _, cx| {
-                            view.webdav.options.proxy = modes[*index];
-                            view.webdav.validation_error = None;
-                            cx.notify();
-                        }))
-                        .children(
-                            [
-                                label("系统代理", "System proxy"),
-                                label("不使用代理", "No proxy"),
-                                label("自定义代理", "Custom proxy"),
-                            ]
-                            .map(|label| {
-                                Tab::new()
-                                    .label(label)
-                                    .text_size(px(visual::TEXT_BODY))
-                                    .aria_label(label)
-                                    .disabled(disabled)
-                                    .flex_1()
-                            }),
-                        ),
-                ),
-            )
-            .when(form.options.proxy == ProxyMode::Custom, |body| {
-                body.child(text(Field::ProxyUrl))
-            })
-            .child(self.webdav_checkbox(
-                "webdav-invalid-certs",
-                label("允许无效的 TLS 证书", "Allow invalid TLS certificates"),
-                form.options.accept_invalid_certs,
-                disabled,
-                |options, checked| options.accept_invalid_certs = checked,
-                cx,
-            ))
-            .when(form.options.accept_invalid_certs, |body| {
-                body.child(
-                    Alert::warning(
-                        "webdav-tls-warning",
-                        label(
-                            "跳过证书验证会让凭据和剪贴板数据面临拦截风险。仅在信任的服务器和网络上使用。",
-                            "Skipping certificate verification can expose credentials and clipboard data. Use only with a trusted server and network.",
-                        ),
-                    )
-                    .small()
-                    .whitespace_normal(),
-                )
-            })
-            .into_any_element()
-    }
-
-    pub(super) fn settings_webdav_selection(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(state) = settings_common::owner_state(&self.owner, cx) else {
-            return div().into_any_element();
-        };
-        let disabled = state.webdav.saving;
-        let language = self.language;
-        let label = |zh, en| tr(language, zh, en);
-        let options = &self.webdav.options;
-        let number = |field: Field| {
-            let label = field.label(language);
-            settings_column_field(label).child(settings_number_field(
-                NumberInput::new(self.webdav.input(field))
-                    .stepper(false)
-                    .accessibility_label(label),
-                disabled,
-            ))
-        };
-        settings_stack()
-            .child(
-                settings_inline()
-                    .child(self.webdav_checkbox(
-                        "webdav-text",
-                        label("文本", "Text"),
-                        options.selection.text,
-                        disabled,
-                        |opts, value| opts.selection.text = value,
-                        cx,
-                    ))
-                    .child(self.webdav_checkbox(
-                        "webdav-images",
-                        label("图片", "Images"),
-                        options.selection.images,
-                        disabled,
-                        |opts, value| opts.selection.images = value,
-                        cx,
-                    ))
-                    .child(self.webdav_checkbox(
-                        "webdav-files",
-                        label("文件", "Files"),
-                        options.selection.files,
-                        disabled,
-                        |opts, value| opts.selection.files = value,
-                        cx,
-                    ))
-                    .child(self.webdav_checkbox(
-                        "webdav-settings",
-                        label("可移植设置", "Portable settings"),
-                        options.selection.settings,
-                        disabled,
-                        |opts, value| opts.selection.settings = value,
-                        cx,
-                    )),
-            )
-            .child(settings_columns().children([Field::ImageLimit, Field::FileLimit].map(number)))
-            .child(settings_description(
-                label(
-                    "0 表示不限大小。连接凭据和本机设置不会同步。",
-                    "0 means no size limit. Connection credentials and device-specific settings aren't synced.",
-                ),
-                cx,
-            ))
-            .child(
-                settings_toggle(cx, Switch::new("webdav-auto-upload"))
-                    .label(label("定时自动上传", "Automatic uploads"))
-                    .checked(options.auto_sync)
-                    .disabled(disabled)
-                    .on_change(cx.listener(|view, checked, _, cx| {
-                        view.webdav.options.auto_sync = *checked;
-                        view.webdav.validation_error = None;
-                        cx.notify();
-                    })),
-            )
-            .child(number(Field::Interval))
-            .child(settings_description(
-                label(
-                    "30–86400 秒；仅在启用同步时上传。",
-                    "30–86400 seconds; uploads only while sync is enabled.",
-                ),
-                cx,
-            ))
-            .into_any_element()
-    }
-
-    fn webdav_checkbox(
+    pub(super) fn settings_webdav_connection_items(
         &self,
-        id: &'static str,
-        label: &'static str,
-        checked: bool,
-        disabled: bool,
-        set: fn(&mut WebDavOptions, bool),
+        cx: &mut Context<Self>,
+    ) -> Vec<SettingItem> {
+        let Some(owner) = owner_state(&self.owner, cx) else {
+            return Vec::new();
+        };
+        let saving = owner.webdav.saving;
+        let language = self.language;
+        let label = move |zh, en| tr(language, zh, en);
+        let form = &self.webdav;
+        let connection = [
+            Field::Url,
+            Field::RemoteDir,
+            Field::Username,
+            Field::Password,
+        ];
+        let fields = connection.map(|field| (field, form.input(field).clone()));
+        let enabled = form.options.enabled;
+        let mut items = vec![
+            self.setting(
+                ("启用 WebDAV 同步", "Enable WebDAV sync"),
+                SettingField::switch(
+                    move |_| enabled,
+                    Self::change_webdav_draft(cx, |form, value| form.options.enabled = value),
+                ),
+            )
+            .disabled(saving),
+            SettingItem::render(move |options, _, _| {
+                settings_form(options).children(fields.iter().map(|&(field, ref input)| {
+                    let (zh, en) = field.label();
+                    let title = label(zh, en);
+                    settings_field().label(title).child(
+                        Input::new(input)
+                            .with_size(options.size())
+                            .aria_label(title)
+                            .disabled(options.is_disabled())
+                            .when(matches!(field, Field::Password), |input| {
+                                input.content_type(InputContentType::Password)
+                            }),
+                    )
+                }))
+            })
+            .keywords(
+                connection
+                    .map(Field::label)
+                    .into_iter()
+                    .flat_map(|(zh, en)| [zh, en]),
+            )
+            .disabled(saving),
+            self.setting(
+                ("代理模式", "Proxy mode"),
+                radio_field(
+                    [
+                        (ProxyMode::System, label("系统代理", "System proxy"), false),
+                        (ProxyMode::None, label("不使用代理", "No proxy"), false),
+                        (
+                            ProxyMode::Custom,
+                            label("自定义代理", "Custom proxy"),
+                            false,
+                        ),
+                    ],
+                    form.options.proxy,
+                    Self::change_webdav_draft(cx, |form, value| form.options.proxy = value),
+                ),
+            )
+            .layout(Axis::Vertical)
+            .disabled(saving),
+        ];
+        if form.options.proxy == ProxyMode::Custom {
+            let input = form.input(Field::ProxyUrl).clone();
+            let (zh, en) = Field::ProxyUrl.label();
+            items.push(
+                self.setting(
+                    (zh, en),
+                    SettingField::render(move |options, _, _| {
+                        Input::new(&input)
+                            .with_size(options.size())
+                            .aria_label(label(zh, en))
+                            .disabled(options.is_disabled())
+                            .w_72()
+                            .max_w_full()
+                    }),
+                )
+                .disabled(saving),
+            );
+        }
+        let accept_invalid_certs = form.options.accept_invalid_certs;
+        let certificate_title = ("允许无效的 TLS 证书", "Allow invalid TLS certificates");
+        items.push(
+            self.setting(
+                certificate_title,
+                SettingField::switch(
+                    move |_| accept_invalid_certs,
+                    Self::change_webdav_draft(cx, |form, value| {
+                        form.options.accept_invalid_certs = value;
+                    }),
+                ),
+            )
+            .disabled(saving),
+        );
+        if accept_invalid_certs {
+            let warning = label(
+                "跳过证书验证会让凭据和剪贴板数据面临拦截风险。仅在信任的服务器和网络上使用。",
+                "Skipping certificate verification can expose credentials and clipboard data. Use only with a trusted server and network.",
+            );
+            items.push(
+                SettingItem::render(move |_, _, _| {
+                    Alert::warning("webdav-tls-warning", warning)
+                        .small()
+                        .whitespace_normal()
+                })
+                .keywords([certificate_title.0, certificate_title.1]),
+            );
+        }
+        items
+    }
+
+    /// Sync state at a glance: enabled, last successful sync, automatic uploads.
+    pub(super) fn settings_webdav_status_items(&self, cx: &mut Context<Self>) -> Vec<SettingItem> {
+        let Some(owner) = owner_state(&self.owner, cx) else {
+            return Vec::new();
+        };
+        let state = &owner.webdav;
+        let language = self.language;
+        let enabled = state.config.enabled;
+        let auto_sync = state.config.auto_sync;
+        let busy = state.busy();
+        let last_sync = state.last_sync.as_deref().map_or_else(
+            || tr(language, "从未", "Never").to_owned(),
+            |time| {
+                DateTime::parse_from_rfc3339(time).map_or_else(
+                    |_| time.to_owned(),
+                    |date| {
+                        date.with_timezone(&Local)
+                            .format("%Y-%m-%d %H:%M:%S")
+                            .to_string()
+                    },
+                )
+            },
+        );
+        vec![tiles_item(
+            &["同步状态", "Sync status", "WebDAV", "上次同步", "Last sync"],
+            move |_, _, cx| {
+                settings_grid(3)
+                    .child(stat_tile(
+                        tr(language, "同步", "Sync"),
+                        if enabled {
+                            tr(language, "已启用", "Enabled")
+                        } else {
+                            tr(language, "已停用", "Disabled")
+                        },
+                        busy.then(|| SharedString::from(tr(language, "正在同步…", "Working…"))),
+                        cx,
+                    ))
+                    .child(stat_tile(
+                        tr(language, "上次成功同步", "Last successful sync"),
+                        last_sync.clone(),
+                        None,
+                        cx,
+                    ))
+                    .child(stat_tile(
+                        tr(language, "定时自动上传", "Automatic uploads"),
+                        if auto_sync {
+                            tr(language, "开启", "On")
+                        } else {
+                            tr(language, "关闭", "Off")
+                        },
+                        None,
+                        cx,
+                    ))
+            },
+        )]
+    }
+
+    /// Synced content types as checkbox tiles.
+    pub(super) fn settings_webdav_selection_items(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Vec<SettingItem> {
+        let Some(owner) = owner_state(&self.owner, cx) else {
+            return Vec::new();
+        };
+        let saving = owner.webdav.saving;
+        let options = &self.webdav.options;
+        let language = self.language;
+        let label = move |zh, en| tr(language, zh, en);
+        let choices: [SelectionChoice; 4] = [
+            (
+                ("文本", "Text"),
+                options.selection.text,
+                |selection, value| selection.text = value,
+            ),
+            (
+                ("图片", "Images"),
+                options.selection.images,
+                |selection, value| selection.images = value,
+            ),
+            (
+                ("文件", "Files"),
+                options.selection.files,
+                |selection, value| selection.files = value,
+            ),
+            (
+                ("可移植设置", "Portable settings"),
+                options.selection.settings,
+                |selection, value| selection.settings = value,
+            ),
+        ];
+        let fields = choices.map(|(title, current, set)| {
+            let apply = Self::change_webdav_draft(cx, move |form, value| {
+                set(&mut form.options.selection, value);
+            });
+            (title, current, apply)
+        });
+        let description = (
+            "连接凭据和本机设置不会同步。",
+            "Connection credentials and device-specific settings aren't synced.",
+        );
+        vec![
+            SettingItem::render(move |options, _, cx| {
+                paired_columns(fields.iter().cloned().enumerate().map(
+                    |(index, ((zh, en), current, apply))| {
+                        checkbox_tile(
+                            SharedString::from(format!("settings-webdav-selection-{index}")),
+                            label(zh, en),
+                            current,
+                            saving || options.is_disabled(),
+                            options.size(),
+                            move |checked, _, cx| apply(*checked, cx),
+                            cx,
+                        )
+                    },
+                ))
+            })
+            .keywords(
+                choices
+                    .into_iter()
+                    .map(|(title, ..)| title)
+                    .chain([description])
+                    .flat_map(|(zh, en)| [zh, en]),
+            ),
+        ]
+    }
+
+    /// Size limits and the upload schedule.
+    pub(super) fn settings_webdav_limits_items(&self, cx: &mut Context<Self>) -> Vec<SettingItem> {
+        let Some(owner) = owner_state(&self.owner, cx) else {
+            return Vec::new();
+        };
+        let saving = owner.webdav.saving;
+        let auto_sync = self.webdav.options.auto_sync;
+        let language = self.language;
+        let label = move |zh, en| tr(language, zh, en);
+        let size_fields = [Field::ImageLimit, Field::FileLimit];
+        let limits = size_fields.map(|field| (field.label(), self.webdav.input(field).clone()));
+        let no_limit = ("0 表示不限大小。", "0 means no size limit.");
+        let interval = self.webdav.input(Field::Interval).clone();
+        let interval_label = Field::Interval.label();
+        let interval = self
+            .setting(
+                interval_label,
+                SettingField::render(move |options, _, _| {
+                    NumberInput::new(&interval)
+                        .with_size(options.size())
+                        .stepper(false)
+                        .placeholder("30–86400")
+                        .accessibility_label(label(interval_label.0, interval_label.1))
+                        .disabled(options.is_disabled())
+                        .w_40()
+                        .max_w_full()
+                }),
+            )
+            .disabled(saving);
+        vec![
+            SettingItem::render(move |options, _, _| {
+                settings_form(options).children(limits.iter().map(|&((zh, en), ref input)| {
+                    let title = label(zh, en);
+                    settings_field().label(title).child(
+                        NumberInput::new(input)
+                            .with_size(options.size())
+                            .stepper(false)
+                            .placeholder(label("0 不限", "0 = unlimited"))
+                            .accessibility_label(title)
+                            .disabled(options.is_disabled())
+                            .w_40()
+                            .max_w_full(),
+                    )
+                }))
+            })
+            .keywords(
+                size_fields
+                    .map(Field::label)
+                    .into_iter()
+                    .chain([no_limit])
+                    .flat_map(|(zh, en)| [zh, en]),
+            )
+            .disabled(saving),
+            self.setting(
+                ("定时自动上传", "Automatic uploads"),
+                SettingField::switch(
+                    move |_| auto_sync,
+                    Self::change_webdav_draft(cx, |form, value| form.options.auto_sync = value),
+                ),
+            )
+            .disabled(saving),
+            interval,
+        ]
+    }
+
+    fn change_webdav_draft<T: 'static>(
         cx: &Context<Self>,
-    ) -> Checkbox {
-        settings_toggle(cx, Checkbox::new(id))
-            .label(label)
-            .checked(checked)
-            .disabled(disabled)
-            .on_change(cx.listener(move |view, checked, _, cx| {
-                set(&mut view.webdav.options, *checked);
-                view.webdav.validation_error = None;
-                cx.notify();
-            }))
+        set: impl Fn(&mut WebDavForm, T) + Clone + 'static,
+    ) -> impl Fn(T, &mut App) + Clone + 'static {
+        let settings = cx.weak_entity();
+        move |value, cx| {
+            let _ = settings.update(cx, |view, cx| {
+                if owner_state(&view.owner, cx).is_some_and(|owner| !owner.webdav.saving) {
+                    set(&mut view.webdav, value);
+                    view.webdav.validation_error = None;
+                    cx.notify();
+                }
+            });
+        }
     }
 }
