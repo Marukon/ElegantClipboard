@@ -34,7 +34,7 @@ impl TodoDragSnapshot {
         &self,
         id: i64,
         text: Option<TextView>,
-        expanded_body: Option<Pixels>,
+        expanded_body: Option<Div>,
         selected: bool,
         controls: Option<(Checkbox, Option<Button>)>,
         cx: &App,
@@ -42,7 +42,7 @@ impl TodoDragSnapshot {
         let layout = self.layout;
         let expanded = expanded_body.is_some();
         let font_size = f32::from(layout.font_size);
-        let family = crate::fonts::resolve_card_family(&crate::design_system::active_fonts(cx));
+        let family = crate::design_system::active_fonts(cx).card.family.clone();
         let has_title = !self.title.is_empty();
         let spacing = px(visual::card_spacing(layout.density));
         let body = text.map(|text| {
@@ -62,9 +62,10 @@ impl TodoDragSnapshot {
                 // Card clicks expand the TODO rather than following embedded links.
                 text.max_lines(lines).max_h(cap).link(|_, _| None)
             };
-            div()
-                .when_some(expanded_body, |body, height| {
-                    body.h(height).capture_any_mouse_up(|event, window, cx| {
+            expanded_body
+                .unwrap_or_else(div)
+                .when(expanded, |body| {
+                    body.capture_any_mouse_up(|event, window, cx| {
                         if event.button == MouseButton::Left && !window.is_window_active() {
                             // Finish selection before activation can change window bounds.
                             window.defer(cx, |window, _| native_window::activate_for_input(window));
@@ -166,41 +167,6 @@ impl MemoSource {
             self.document = Some(cx.new(|cx| TextViewState::markdown(&self.markdown, cx)));
         }
     }
-}
-
-pub(super) fn todo_empty(message: &str, cx: &App) -> Div {
-    div()
-        .flex_1()
-        .min_h_0()
-        .px(px(visual::SPACE_6))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(visual::SPACE_3))
-        .child(
-            div()
-                .size(px(48.))
-                .rounded(cx.theme().radius_lg)
-                .bg(cx.theme().muted)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    Icon::new(IconName::CircleCheck)
-                        .size(px(visual::SPACE_6))
-                        .text_color(cx.theme().muted_foreground),
-                ),
-        )
-        .child(
-            div()
-                .max_w(px(320.))
-                .text_size(px(visual::TEXT_BODY))
-                .text_center()
-                .line_height(relative(1.5))
-                .text_color(cx.theme().muted_foreground)
-                .child(message.to_owned()),
-        )
 }
 
 impl ClipboardView {
@@ -338,7 +304,14 @@ impl ClipboardView {
                     }
                 })
             }),
-            expanded.then(|| card_layout.body_height(row_height, !snapshot.title.is_empty())),
+            expanded.then(|| {
+                let layout = self.todo_layout.clone();
+                div()
+                    .h(card_layout.body_height(row_height, !snapshot.title.is_empty()))
+                    .on_prepaint(move |bounds, _, _| {
+                        layout.borrow_mut().expanded_body_bounds = Some(bounds);
+                    })
+            }),
             self.selected_todo == Some(id),
             Some((completion, preview)),
             cx,
@@ -437,12 +410,6 @@ impl ClipboardView {
                     this.select_todo(id, cx);
                 }
             }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.prepare_memo_drag(id, cx);
-                }),
-            )
             .when_some(document, |row, document| {
                 row.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.toggle_memo_preview(id, &document, window, cx);

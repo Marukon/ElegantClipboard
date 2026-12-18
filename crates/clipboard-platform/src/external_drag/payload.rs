@@ -1,142 +1,194 @@
-use anyhow::{Context, Result, bail};
-use clipboard_core::{History, MAX_IMAGE_BYTES, database::ClipboardItem};
+use crate::drag_content::{DragContent, DragFile, DropFiles, read_png};
+use anyhow::{Context, Result, bail, ensure};
+use clipboard_core::database::ContentType;
 use std::{
-    io::Write,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    sync::{Arc, LazyLock},
 };
-use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::{
+    Foundation::{E_UNEXPECTED, STG_E_READFAULT},
+    Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
+    System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT},
+    UI::Shell::{FD_ATTRIBUTES, FD_FILESIZE, FD_UNICODE, FILEDESCRIPTORW, FILEGROUPDESCRIPTORW},
+};
 
-/// QQ reads a dropped image after `DoDragDrop` returns. Keep that file alive.
-const IMAGE_DROP_RETENTION: Duration = Duration::from_secs(30);
-
-/// Image drags offer a temporary PNG file first, then a ready 24-bit CF_DIB and PNG bytes.
+/// Each format is rendered once per drag, shared across the OLE object and its owner.
 #[derive(Clone, Debug)]
 pub struct PreparedExternalDrag {
-    pub(super) formats: Arc<Vec<(u16, Vec<u8>)>>,
-    image_file: Option<Arc<ImageDropFile>>,
+    pub(super) formats: Arc<Vec<(u16, Arc<GlobalFormat>)>>,
+    pub(super) file_contents: Option<(u16, Arc<String>)>,
 }
 
-/// A PNG written only for this drag. The stored history file is never offered.
 #[derive(Debug)]
-struct ImageDropFile {
-    path: tempfile::TempPath,
+struct Rendered {
+    bytes: Vec<u8>,
+    files: Option<DropFiles>,
 }
 
-impl ImageDropFile {
-    fn create(png: &[u8]) -> Result<Self> {
-        let mut file = tempfile::Builder::new()
-            .prefix("elegant-clipboard-drag-")
-            .suffix(".png")
-            .tempfile()
-            .context("无法创建拖放图片临时文件")?;
-        file.write_all(png).context("无法写入拖放图片临时文件")?;
-        file.flush().context("无法保存拖放图片临时文件")?;
-        Ok(Self {
-            path: file.into_temp_path(),
-        })
+type Renderer = Box<dyn FnOnce() -> Result<Rendered> + Send + Sync>;
+
+#[derive(Debug)]
+pub(super) struct GlobalFormat(LazyLock<Result<Rendered>, Renderer>);
+
+impl GlobalFormat {
+    fn deferred(render: impl FnOnce() -> Result<Vec<u8>> + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self(LazyLock::new(Box::new(move || {
+            Ok(Rendered {
+                bytes: render()?,
+                files: None,
+            })
+        }))))
     }
 
-    fn path(&self) -> &Path {
-        &self.path
+    fn drop_files(create: impl FnOnce() -> Result<DropFiles> + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self(LazyLock::new(Box::new(move || {
+            let files = create()?;
+            Ok(Rendered {
+                bytes: file_drop(&files.paths)?,
+                files: Some(files),
+            })
+        }))))
+    }
+
+    pub(super) fn bytes(&self) -> windows::core::Result<&[u8]> {
+        // A decoder failure (including a panic) must never unwind through IDataObject.
+        let rendered = catch_unwind(AssertUnwindSafe(|| LazyLock::force(&self.0)))
+            .map_err(|_| E_UNEXPECTED)?;
+        Ok(&rendered.as_ref().map_err(|_| STG_E_READFAULT)?.bytes)
     }
 }
 
-/// Dropped targets may open the path after OLE returns. Cancelled drags delete immediately.
-pub(super) fn retain_dropped_image(payload: &PreparedExternalDrag) {
-    let Some(file) = payload.image_file.clone() else {
-        return;
-    };
-    let now = Instant::now();
-    let mut retained = RETAINED_IMAGE_DROPS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    retained.retain(|entry| entry.expires_at > now);
-    retained.push(RetainedImageDrop {
-        expires_at: now + IMAGE_DROP_RETENTION,
-        _file: file,
-    });
+impl PreparedExternalDrag {
+    /// Never render a format just to extend the lifetime of a dropped file.
+    pub(crate) fn dropped_files(&self) -> Option<&DropFiles> {
+        self.formats
+            .iter()
+            .find_map(|(_, format)| LazyLock::get(&format.0)?.as_ref().ok()?.files.as_ref())
+    }
 }
 
-struct RetainedImageDrop {
-    expires_at: Instant,
-    _file: Arc<ImageDropFile>,
+pub(crate) fn prepare_content(content: DragContent) -> Result<PreparedExternalDrag> {
+    match content {
+        DragContent::Text {
+            kind,
+            text,
+            html,
+            rtf,
+        } => prepare_text(text, html, rtf, kind == ContentType::Text),
+        DragContent::Image(path) => prepare_image(path),
+        DragContent::Files(files) => prepare_files(files),
+    }
 }
 
-static RETAINED_IMAGE_DROPS: Mutex<Vec<RetainedImageDrop>> = Mutex::new(Vec::new());
+fn prepare_files(files: Vec<DragFile>) -> Result<PreparedExternalDrag> {
+    ensure!(!files.is_empty(), "拖放文件列表为空");
+    let drop = GlobalFormat::drop_files(move || DropFiles::materialize(&files));
+    Ok(PreparedExternalDrag {
+        formats: Arc::new(vec![(CF_HDROP.0, drop)]),
+        file_contents: None,
+    })
+}
 
-/// Decodes the stored PNG into CF_DIB before the drop target asks for it.
-pub fn prepare_external_drag(item: &ClipboardItem) -> Result<PreparedExternalDrag> {
+fn prepare_image(path: String) -> Result<PreparedExternalDrag> {
+    let png = GlobalFormat::deferred(move || read_png(Path::new(&path)));
+    let file_source = Arc::clone(&png);
+    let drop = GlobalFormat::drop_files(move || DropFiles::from_png(file_source.bytes()?));
+    let bitmap_source = Arc::clone(&png);
+    let dib = GlobalFormat::deferred(move || crate::cf_dib::from_png(bitmap_source.bytes()?));
+    Ok(PreparedExternalDrag {
+        // QQ prefers a disposable file, not the stored history path.
+        formats: Arc::new(vec![
+            (CF_HDROP.0, drop),
+            (CF_DIB.0, dib),
+            (registered_format("PNG")?, png),
+        ]),
+        file_contents: None,
+    })
+}
+
+fn prepare_text(
+    text: Option<String>,
+    html: Option<String>,
+    rtf: Option<String>,
+    virtual_file: bool,
+) -> Result<PreparedExternalDrag> {
     let mut formats = Vec::new();
-    let mut image_file = None;
-    match item.content_type.as_str() {
-        "files" => {
-            let paths = History::file_paths_for_copy(item)?;
-            formats.push((CF_HDROP.0, file_drop(&paths)?));
+    let mut file_contents = None;
+    if let Some(text) = text {
+        ensure!(!text.contains('\0'), "拖放文本包含无效的空字符");
+        let text = Arc::new(text);
+        let unicode = Arc::clone(&text);
+        formats.push((
+            CF_UNICODETEXT.0,
+            GlobalFormat::deferred(move || Ok(crate::instance::to_wide_bytes(&unicode))),
+        ));
+        if virtual_file {
+            let size = u32::try_from(text.len()).context("拖放文本超过内存流大小限制")?;
+            formats.push((
+                registered_format("FileGroupDescriptorW")?,
+                GlobalFormat::deferred(move || Ok(text_descriptor(size))),
+            ));
+            file_contents = Some((registered_format("FileContents")?, text));
         }
-        "image" => {
-            let path = item.image_path.as_deref().context("图片文件路径缺失")?;
-            let metadata = std::fs::metadata(path)?;
-            if !metadata.is_file() || metadata.len() > MAX_IMAGE_BYTES as u64 {
-                bail!("拖放图片无效或超过 50 MiB");
-            }
-            let png = std::fs::read(path).with_context(|| format!("读取拖放图片失败：{path}"))?;
-            let file = ImageDropFile::create(&png)?;
-            let offered = file
-                .path()
-                .to_str()
-                .context("拖放图片临时路径不是 Unicode")?
-                .to_owned();
-            image_file = Some(Arc::new(file));
-            // QQ prefers a file it can open after the drop returns.
-            formats.push((CF_HDROP.0, file_drop(&[offered])?));
-            formats.push((CF_DIB.0, crate::cf_dib::from_png(&png)?));
-            formats.push((registered_format("PNG")?, png));
-        }
-        "text" | "url" | "html" | "rtf" => {
-            if let Some(text) = item.text_content.as_deref().filter(|text| !text.is_empty()) {
-                formats.push((CF_UNICODETEXT.0, unicode_text(text)?));
-            }
-            if let Some(html) = item.html_content.as_deref().filter(|html| !html.is_empty()) {
-                formats.push((registered_format("HTML Format")?, html_format(html)?));
-            }
-            if let Some(rtf) = item
-                .rtf_content
-                .as_deref()
-                .and_then(clipboard_core::rich::decode_rtf_for_clipboard)
-            {
-                formats.push((registered_format("Rich Text Format")?, rtf));
-            }
-        }
-        kind => bail!("记录类型 {kind} 不支持拖放"),
     }
-    if formats.is_empty() {
-        bail!("记录没有可拖放的内容");
+    if let Some(html) = html {
+        ensure!(!html.contains('\0'), "HTML 拖放内容包含无效的空字符");
+        formats.push((
+            registered_format("HTML Format")?,
+            GlobalFormat::deferred(move || Ok(html_format(&html))),
+        ));
     }
+    if let Some(rtf) = rtf {
+        formats.push((
+            registered_format("Rich Text Format")?,
+            GlobalFormat::deferred(move || {
+                clipboard_core::rich::decode_rtf_for_clipboard(&rtf).context("拖放 RTF 内容无效")
+            }),
+        ));
+    }
+    ensure!(!formats.is_empty(), "记录没有可拖放的内容");
     Ok(PreparedExternalDrag {
         formats: Arc::new(formats),
-        image_file,
+        file_contents,
     })
 }
 
-pub fn prepare_plain_text(text: &str) -> Result<PreparedExternalDrag> {
-    let text = text.trim();
-    if text.is_empty() {
-        bail!("没有可拖放的内容");
+fn text_descriptor(size: u32) -> Vec<u8> {
+    let name = chrono::Local::now()
+        .format("EC-%Y%m%d-%H%M%S-%3f.txt")
+        .to_string();
+    let mut filename = [0; 260];
+    for (unit, value) in filename.iter_mut().zip(name.encode_utf16()) {
+        *unit = value;
     }
-    Ok(PreparedExternalDrag {
-        formats: Arc::new(vec![(CF_UNICODETEXT.0, unicode_text(text)?)]),
-        image_file: None,
-    })
+    let group = FILEGROUPDESCRIPTORW {
+        cItems: 1,
+        fgd: [FILEDESCRIPTORW {
+            dwFlags: (FD_ATTRIBUTES.0 | FD_FILESIZE.0 | FD_UNICODE.0) as u32,
+            dwFileAttributes: FILE_ATTRIBUTE_NORMAL.0,
+            nFileSizeLow: size,
+            cFileName: filename,
+            ..Default::default()
+        }],
+    };
+    // 两个结构均为 packed(1)，未指定的字段已清零，可按 Shell 的原生布局复制。
+    unsafe {
+        std::slice::from_raw_parts(std::ptr::from_ref(&group).cast::<u8>(), size_of_val(&group))
+    }
+    .to_vec()
 }
 
 #[cfg(test)]
 impl PreparedExternalDrag {
     pub(super) fn formats_only(formats: Vec<(u16, Vec<u8>)>) -> Self {
+        let formats = formats
+            .into_iter()
+            .map(|(id, bytes)| (id, GlobalFormat::deferred(move || Ok(bytes))))
+            .collect();
         Self {
             formats: Arc::new(formats),
-            image_file: None,
+            file_contents: None,
         }
     }
 }
@@ -145,13 +197,6 @@ fn registered_format(name: &str) -> Result<u16> {
     Ok(clipboard_win::register_format(name)
         .context("注册拖放格式失败")?
         .get() as u16)
-}
-
-fn unicode_text(text: &str) -> Result<Vec<u8>> {
-    if text.contains('\0') {
-        bail!("拖放文本包含无效的空字符");
-    }
-    Ok(crate::instance::to_wide_bytes(text))
 }
 
 fn file_drop(paths: &[String]) -> Result<Vec<u8>> {
@@ -164,19 +209,14 @@ fn file_drop(paths: &[String]) -> Result<Vec<u8>> {
         .flat_map(u32::to_le_bytes)
         .collect();
     for path in paths {
-        if !Path::new(path).is_absolute() || !Path::new(path).exists() {
-            bail!("拖放源文件或文件夹已不存在：{path}");
-        }
-        bytes.extend(unicode_text(path)?);
+        ensure!(!path.contains('\0'), "拖放路径包含无效的空字符");
+        bytes.extend(path.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
     }
     bytes.extend([0, 0]);
     Ok(bytes)
 }
 
-fn html_format(fragment: &str) -> Result<Vec<u8>> {
-    if fragment.contains('\0') {
-        bail!("HTML 拖放内容包含无效的空字符");
-    }
+fn html_format(fragment: &str) -> Vec<u8> {
     let prefix = "<html><body><!--StartFragment-->";
     let suffix = "<!--EndFragment--></body></html>";
     let header = |start, end, fragment_start, fragment_end| {
@@ -193,5 +233,60 @@ fn html_format(fragment: &str) -> Result<Vec<u8>> {
     bytes.extend_from_slice(fragment.as_bytes());
     bytes.extend_from_slice(suffix.as_bytes());
     bytes.push(0);
-    Ok(bytes)
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::external_drag::data_object::{data_object, format_etc};
+    use windows::Win32::{
+        Foundation::S_OK,
+        System::Com::{DATADIR_GET, FORMATETC, IDataObject},
+    };
+
+    fn probe_formats(object: &IDataObject) -> Result<()> {
+        let enumeration = unsafe { object.EnumFormatEtc(DATADIR_GET.0 as u32) }?;
+        let mut entry = [FORMATETC::default()];
+        while unsafe { enumeration.Next(&mut entry, None) } == S_OK {
+            assert_eq!(unsafe { object.QueryGetData(&entry[0]) }, S_OK);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn image_probes_do_not_read_pixels_and_first_request_rechecks_size() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("source.png");
+        image::RgbaImage::new(2, 2).save(&path)?;
+        let object = data_object(prepare_image(path.to_string_lossy().into_owned())?);
+        probe_formats(&object)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_len(clipboard_core::MAX_IMAGE_BYTES as u64 + 1)?;
+        for id in [registered_format("PNG")?, CF_DIB.0, CF_HDROP.0] {
+            let error = unsafe { object.GetData(&format_etc(id)) }.err().unwrap();
+            assert_eq!(error.code(), STG_E_READFAULT);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn files_only_probes_do_not_snapshot_a_disappearing_image() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("source.png");
+        image::RgbaImage::new(2, 2).save(&path)?;
+        let prepared = prepare_content(DragContent::Files(vec![DragFile::Image(
+            path.to_string_lossy().into_owned(),
+        )]))?;
+        let object = data_object(prepared);
+        probe_formats(&object)?;
+        std::fs::remove_file(path)?;
+        let error = unsafe { object.GetData(&format_etc(CF_HDROP.0)) }
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), STG_E_READFAULT);
+        Ok(())
+    }
 }

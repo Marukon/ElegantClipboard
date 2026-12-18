@@ -1,4 +1,4 @@
-//! Legacy-compatible WebDAV metadata archives. Media access is the caller's responsibility.
+//! WebDAV metadata inside authenticated transport, also used for explicit legacy imports.
 
 use crate::database::{ClipboardItem, ContentType};
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,7 @@ impl Default for SyncSelection {
             text: true,
             images: true,
             files: true,
-            settings: true,
+            settings: false,
             max_image_kib: 5120,
             max_file_kib: 5120,
         }
@@ -35,6 +35,10 @@ impl Default for SyncSelection {
 }
 
 impl SyncSelection {
+    pub(crate) fn includes_history(&self) -> bool {
+        self.text || self.images || self.files
+    }
+
     pub fn allows_kind(&self, kind: ContentType) -> bool {
         match kind {
             ContentType::Image => self.images,
@@ -75,12 +79,17 @@ pub struct SyncArchive {
     pub settings: BTreeMap<String, String>,
     /// Wire item ID to custom group name. The default group is not listed.
     pub item_groups: BTreeMap<i64, String>,
+    /// Custom groups with no local records, in display order before content filtering.
+    pub empty_groups: Vec<String>,
 }
 
 impl SyncArchive {
     /// Apply the download selection before looking up media. The platform checks
     /// size against actual media bytes and resolves the remaining path references.
     pub fn apply_selection(&mut self, selection: &SyncSelection) {
+        if !selection.includes_history() {
+            self.empty_groups.clear();
+        }
         if !selection.settings {
             self.settings.clear();
         }
@@ -97,5 +106,6 @@ impl SyncArchive {
 #[derive(Debug, Default)]
 pub struct SyncImportReport {
     pub items: usize,
+    pub empty_groups_added: usize,
     pub settings_changed: bool,
 }

@@ -1,57 +1,94 @@
+mod metadata;
 mod motion;
 
 use super::*;
 
 use clipboard_core::preferences::PinMarkerStyle;
 
-struct PinMarker {
-    style: PinMarkerStyle,
-    inset: Pixels,
-    size: gpui_kit::Size<Pixels>,
+enum PinMarker {
+    Swallowtail {
+        inset: Pixels,
+        size: gpui_kit::Size<Pixels>,
+    },
+    FoldedCorner {
+        side: Pixels,
+    },
+    SideBars,
 }
 
 impl PinMarker {
     fn new(style: PinMarkerStyle, cx: &App) -> Self {
-        let em = cx.theme().font_size;
-        let radius = crate::card_radius::card_radius(cx);
         match style {
-            PinMarkerStyle::Swallowtail => Self {
-                style,
-                inset: (em * 0.875).max(radius),
-                size: size(em * 0.6875, em * 1.25),
-            },
-            PinMarkerStyle::FoldedCorner => {
-                // Both ends of the fold meet the straight edges, even at a large radius.
-                let side = (em * 1.125).max(radius);
-                Self {
-                    style,
-                    inset: px(0.),
-                    size: size(side, side),
+            PinMarkerStyle::Swallowtail => {
+                let em = cx.theme().font_size;
+                Self::Swallowtail {
+                    inset: (em * 0.875).max(crate::card_radius::card_radius(cx)),
+                    size: size(em * 0.8, em * 1.45),
                 }
             }
+            PinMarkerStyle::FoldedCorner => Self::FoldedCorner {
+                // Both ends of the fold meet the straight edges, even at a large radius.
+                side: (cx.theme().font_size * 1.125).max(crate::card_radius::card_radius(cx)),
+            },
+            PinMarkerStyle::SideBars => Self::SideBars,
         }
     }
 
     fn clearance(&self, cx: &App) -> Pixels {
-        self.inset + self.size.width + cx.theme().font_size * 0.25
+        let width = match self {
+            Self::Swallowtail { inset, size } => *inset + size.width,
+            Self::FoldedCorner { side } => *side,
+            Self::SideBars => return px(0.),
+        };
+        width + cx.theme().font_size * 0.25
     }
 
-    fn render(&self, language: LanguagePreference, cx: &App) -> impl IntoElement {
+    fn decorate(&self, card: Div, language: LanguagePreference, cx: &App) -> Div {
         let marker = div()
             .id("pin-marker")
             .aria_label(tr(language, "置顶", "Pinned"))
-            .absolute()
-            .top_0()
-            .right(self.inset)
-            .w(self.size.width)
-            .h(self.size.height);
-        if self.style == PinMarkerStyle::FoldedCorner {
-            return marker.child(folded_corner(cx));
-        }
+            .absolute();
+        let marker = match self {
+            Self::SideBars => {
+                let width = px(3.);
+                let border = px(visual::BORDER_WIDTH);
+                let offset = (border - width) * 0.5;
+                let bar = || {
+                    div()
+                        .w(width)
+                        .h(relative(0.9))
+                        .rounded_full()
+                        .bg(cx.theme().primary)
+                };
+                let bars = marker
+                    .left(offset)
+                    .right(offset)
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(bar())
+                    .child(bar());
+                // GPUI paints a border after its children. Bars must overlay the stroke.
+                return div().relative().h_full().child(card).child(bars);
+            }
+            Self::FoldedCorner { side } => {
+                return card.child(
+                    marker
+                        .top_0()
+                        .right_0()
+                        .size(*side)
+                        .child(folded_corner(cx)),
+                );
+            }
+            Self::Swallowtail { inset, size } => {
+                marker.top_0().right(*inset).w(size.width).h(size.height)
+            }
+        };
         let theme = cx.theme();
-        let dark = theme.is_dark();
         let shadow_offset = theme.font_size * 0.09;
-        let (shadow, ribbon) = if dark {
+        let (shadow, ribbon) = if theme.is_dark() {
             (
                 theme.popover.opacity(0.65),
                 theme.accent_foreground.opacity(0.86),
@@ -59,22 +96,18 @@ impl PinMarker {
         } else {
             (theme.foreground.opacity(0.22), theme.primary)
         };
-        marker
-            .child(
-                svg()
-                    .path(startup::PIN_BOOKMARK_ASSET)
-                    .absolute()
-                    .top(shadow_offset)
-                    .left(-shadow_offset)
-                    .size_full()
-                    .text_color(shadow),
-            )
-            .child(
-                svg()
-                    .path(startup::PIN_BOOKMARK_ASSET)
-                    .size_full()
-                    .text_color(ribbon),
-            )
+        let bookmark = || svg().path(startup::PIN_BOOKMARK_ASSET).size_full();
+        card.child(
+            marker
+                .child(
+                    bookmark()
+                        .absolute()
+                        .top(shadow_offset)
+                        .left(-shadow_offset)
+                        .text_color(shadow),
+                )
+                .child(bookmark().text_color(ribbon)),
+        )
     }
 }
 
@@ -146,6 +179,8 @@ pub(super) fn pin_marker_clearance(style: PinMarkerStyle, cx: &App) -> Pixels {
     PinMarker::new(style, cx).clearance(cx)
 }
 
+pub(super) const SEARCH_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
+
 #[derive(Clone)]
 pub(super) struct CardText {
     text: SharedString,
@@ -170,7 +205,7 @@ impl CardText {
                     HighlightStyle {
                         color: Some(cx.theme().blue),
                         background_color: Some(cx.theme().primary.opacity(0.18)),
-                        font_weight: Some(FontWeight::SEMIBOLD),
+                        font_weight: Some(SEARCH_WEIGHT),
                         ..Default::default()
                     },
                 )
@@ -190,11 +225,11 @@ pub(super) struct HistoryCardSnapshot {
     pub(super) is_files: bool,
     pub(super) is_pinned: bool,
     pub(super) card_index: usize,
-    pub(super) source_app_name: Option<String>,
-    pub(super) source_app_icon: Option<String>,
+    pub(super) source_app_name: Option<SharedString>,
+    pub(super) source_app_icon: Option<SharedString>,
     pub(super) display: DisplayPreference,
     pub(super) language: LanguagePreference,
-    pub(super) summary: String,
+    pub(super) summary: SharedString,
     pub(super) title: CardText,
     pub(super) is_note: bool,
     pub(super) source_match: Option<CardText>,
@@ -206,95 +241,22 @@ pub(super) struct HistoryCardSnapshot {
     pub(super) selected: bool,
 }
 
-impl HistoryCardSnapshot {
-    fn metadata_row(&self, drop_hint: Option<&'static str>, cx: &App) -> Div {
-        let source_icon = self
-            .source_app_icon
-            .as_deref()
-            .filter(|path| !path.is_empty());
-        let (show_source_name, show_source_icon) =
-            source_app_parts(self.display.source_app_display, source_icon.is_some());
-        let summary = drop_hint.map_or_else(|| self.summary.clone().into(), SharedString::from);
-        div()
-            .h(px(visual::METADATA_ROW_HEIGHT))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(visual::SPACE_2))
-            .text_size(px(visual::TEXT_SMALL))
-            .text_color(if self.file_warning {
-                cx.theme().danger
-            } else {
-                cx.theme().muted_foreground.opacity(0.85)
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .when(drop_hint.is_some(), |summary| {
-                        summary.text_color(cx.theme().accent_foreground)
-                    })
-                    .child(summary),
-            )
-            .when(self.display.show_source_app, |footer| {
-                footer.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(visual::SPACE_1))
-                        .max_w(px(200.))
-                        .overflow_hidden()
-                        .when_some(
-                            show_source_icon.then_some(source_icon).flatten(),
-                            |source, path| {
-                                source.child(
-                                    img(PathBuf::from(path))
-                                        .w(px(visual::ICON_SIZE))
-                                        .h(px(visual::ICON_SIZE))
-                                        .flex_none()
-                                        .object_fit(ObjectFit::Contain)
-                                        .with_fallback(|| div().into_any_element()),
-                                )
-                            },
-                        )
-                        .when(show_source_name, |source| {
-                            let name = self
-                                .source_app_name
-                                .as_deref()
-                                .map(|name| source_app_visible_name(name, false).to_owned())
-                                .unwrap_or_default();
-                            source.child(
-                                div()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(name),
-                            )
-                        }),
-                )
-            })
-            .when(self.display.show_card_number, |footer| {
-                footer.child(
-                    div()
-                        .flex_none()
-                        .min_w(px(visual::SPACE_6))
-                        .h(px(visual::SPACE_4))
-                        .px(px(visual::SPACE_1))
-                        .rounded_full()
-                        .bg(cx.theme().primary.opacity(0.12))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(cx.theme().primary)
-                        .child((self.card_index + 1).to_string()),
-                )
-            })
-    }
+pub(super) enum CardSurface<'a> {
+    History {
+        background: Hsla,
+        border: Hsla,
+        translated: bool,
+        window: &'a Window,
+        action_width: Pixels,
+        actions: Option<AnyElement>,
+        corner_title: Option<history_geometry::TitleLayout>,
+        source_filter: Option<WeakEntity<ClipboardView>>,
+    },
+    Drag(Option<&'static str>),
+    Sample,
+}
 
+impl HistoryCardSnapshot {
     fn media_visual(&self, preview: bool, cx: &App) -> Div {
         let is_image = self.is_image;
         let show_file_icon = self.is_files && self.thumbnail_path.is_none();
@@ -366,14 +328,14 @@ impl HistoryCardSnapshot {
             })
     }
 
-    fn content_text(&self, cx: &App) -> Div {
-        let fonts = crate::design_system::active_fonts(cx);
+    fn content_text(&self, lines: u8, cx: &App) -> Div {
+        let font = &crate::design_system::active_fonts(cx).card;
         let text = div()
             .min_w_0()
-            .font_family(crate::fonts::resolve_card_family(&fonts))
-            .text_size(px(f32::from(fonts.card_font_size)))
+            .font_family(font.family.clone())
+            .text_size(font.size)
             .line_height(relative(visual::COPY_LINE_HEIGHT))
-            .line_clamp(self.display.card_max_lines as usize)
+            .line_clamp(usize::from(lines))
             .text_ellipsis()
             .text_color(if self.file_warning {
                 cx.theme().danger
@@ -400,44 +362,77 @@ impl HistoryCardSnapshot {
         )
     }
 
-    pub(super) fn surface(&self, preview: bool, drop_hint: Option<&'static str>, cx: &App) -> Div {
+    pub(super) fn surface(&self, surface: CardSurface<'_>, cx: &App) -> Div {
+        let preview = matches!(surface, CardSurface::Drag(_));
+        let translated = matches!(
+            surface,
+            CardSurface::History {
+                translated: true,
+                ..
+            }
+        );
+        let (background, border) = match &surface {
+            CardSurface::History {
+                background, border, ..
+            } => (*background, *border),
+            CardSurface::Drag(_) => (
+                cx.theme().popover,
+                if self.selected {
+                    cx.theme().list_active_border
+                } else {
+                    crate::design_system::container_border(cx)
+                },
+            ),
+            CardSurface::Sample if self.selected => {
+                (cx.theme().list_active, cx.theme().list_active_border)
+            }
+            CardSurface::Sample => (
+                cx.theme().colors.list,
+                crate::design_system::container_border(cx),
+            ),
+        };
         let media_layout = self.is_image || self.is_files;
         let spacing = visual::card_spacing(self.display.card_density);
         let padding = visual::card_padding(self.display.card_density);
         let pin = self
             .is_pinned
             .then(|| PinMarker::new(self.display.pin_marker_style, cx));
-        let body = div().min_w_0().overflow_hidden().flex().items_start();
+        let title = match &surface {
+            CardSurface::History {
+                corner_title: Some(layout),
+                ..
+            } => div()
+                .min_w_0()
+                .pt(layout.top)
+                .pr(layout.right)
+                .child(self.content_text(layout.lines, cx)),
+            _ => self.content_text(self.display.card_max_lines, cx),
+        };
+        let body = div()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .flex()
+            .items_start();
         // The summary stays on its own row. Beside a thumbnail it wraps mid-token
         // ("今天 20" / "24 · 文件") once the source name takes the remaining width.
         let body = if media_layout {
             body.gap(px(visual::SPACE_3))
                 .child(self.media_visual(preview, cx))
-                .child(self.content_text(cx).flex_1().overflow_hidden())
+                .child(title.flex_1().overflow_hidden())
         } else {
-            body.flex_1()
-                .min_h_0()
-                .child(self.content_text(cx).flex_1())
+            body.flex_1().child(title.flex_1())
         };
         div()
             .h_full()
             .group("")
             .p(px(padding))
             .rounded(crate::card_radius::card_radius(cx))
+            .when(translated, |card| card.rounded_b(px(0.)))
             .overflow_hidden()
             .border(px(visual::BORDER_WIDTH))
-            .border_color(if self.selected {
-                cx.theme().list_active_border
-            } else {
-                crate::design_system::container_border(cx)
-            })
-            .bg(if preview {
-                cx.theme().popover
-            } else if self.selected {
-                cx.theme().list_active
-            } else {
-                cx.theme().colors.list
-            })
+            .border_color(border)
+            .bg(background)
             .relative()
             .flex()
             .flex_col()
@@ -445,10 +440,8 @@ impl HistoryCardSnapshot {
             .child(body.when_some(pin.as_ref(), |body, pin| {
                 body.pr((pin.clearance(cx) - px(padding)).max(px(0.)))
             }))
-            .child(self.metadata_row(drop_hint, cx))
-            .when_some(pin.as_ref(), |card, pin| {
-                card.child(pin.render(self.language, cx))
-            })
+            .child(self.metadata_row(surface, cx))
+            .when_some(pin, |card, pin| pin.decorate(card, self.language, cx))
     }
 }
 
@@ -464,6 +457,24 @@ pub(super) fn drag_card(dimensions: gpui_kit::Size<Pixels>, density: CardDensity
 }
 
 impl HistoryDrag {
+    pub(super) fn set_export_hint(&mut self, files_only: bool) {
+        let language = self.card.language;
+        let count = self.batch_count;
+        self.card.summary = match (count, files_only) {
+            (0, false) => return,
+            (0, true) => tr(language, "以文件拖出", "Drag as file").to_owned(),
+            (_, true) => format!(
+                "{count} {}",
+                tr(language, "条 · 以文件拖出", "selected · as files")
+            ),
+            (_, false) => format!(
+                "{count} {}",
+                tr(language, "条 · 拖出选中项", "selected · drag out")
+            ),
+        }
+        .into();
+    }
+
     pub(super) fn size(&self) -> gpui_kit::Size<Pixels> {
         self.size.get()
     }
@@ -476,7 +487,7 @@ impl HistoryDrag {
             .get()
             .then(|| favorite_drop::release_hint(self.card.language, self.favorite_only));
         drag_card(self.size(), self.card.display.card_density, cx)
-            .child(self.card.surface(true, drop_hint, cx))
+            .child(self.card.surface(CardSurface::Drag(drop_hint), cx))
             .into_any_element()
     }
 }

@@ -8,15 +8,20 @@ license.workspace = true
 anyhow.workspace = true
 clipboard-core = { path = "../clipboard-core" }
 
+argon2 = { version = "0.5.3", features = ["zeroize"] }
 async-channel.workspace = true
 base64.workspace = true
 blake3.workspace = true
+chacha20poly1305 = { version = "0.10.1", features = ["stream"] }
 chrono.workspace = true
 clipboard-rs.workspace = true
 directories.workspace = true
+getrandom = "0.4.3"
+hex = "0.4.3"
+http-auth = { version = "=0.1.10", features = ["http10"] }
 image.workspace = true
-md-5 = "0.11.0"
-roxmltree = "0.21.2"
+md-5 = { version = "0.11.0", default-features = false }
+roxmltree = { version = "0.21.2", default-features = false, features = ["std"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -24,10 +29,18 @@ tempfile.workspace = true
 ureq = { workspace = true, features = ["socks-proxy"] }
 url.workspace = true
 uuid = { version = "1", features = ["v4"] }
+zeroize = "1.9.2"
+
+[dev-dependencies]
+rcgen = { version = "0.13.2", default-features = false, features = ["ring"] }
+rusqlite.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
 
 [target.'cfg(windows)'.dependencies]
 clipboard-win.workspace = true
+keyring = { version = "3.6.3", features = ["windows-native"] }
 parking_lot.workspace = true
+# #[implement] expands to ::windows_core paths for the OLE drag objects.
 windows-core = "0.101.0"
 windows = { workspace = true, features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging", "Win32_System_Variant", "Win32_System_WinRT", "Data_Xml_Dom", "UI_Notifications"] }
 winreg = "0.56"
@@ -36,14 +49,20 @@ winreg = "0.56"
 windows = { workspace = true, features = ["Win32_System_StationsAndDesktops"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14.3", default-features = false, features = ["async-io", "global_shortcuts"] }
+async-io = "2.6"
+futures-lite = "2.7"
+wl-clipboard-rs = "0.9.5"
+keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust"] }
 notify-rust = { version = "4.19.0", default-features = false, features = ["z"] }
 clipboard-rs = { workspace = true, features = ["wayland"] }
-x11rb = { version = "0.14", features = ["xtest", "xinput", "shape", "xfixes", "res"] }
+x11rb = { workspace = true, features = ["xtest", "xinput", "shape", "xfixes", "res"] }
 xkeysym = "0.2.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.6"
-objc2-foundation = "0.3"
+keyring = { version = "3.6.3", features = ["apple-native"] }
+objc2.workspace = true
+objc2-foundation.workspace = true
 objc2-user-notifications = { version = "=0.3.2", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotificationSettings", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger", "UNNotification"] }
 global-hotkey = "0.11"
 block2 = "0.6"

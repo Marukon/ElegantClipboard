@@ -2,7 +2,8 @@ use super::*;
 
 impl ClipboardView {
     pub(super) fn start_sequence_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shortcut_change_pending()
+        if !self.global_shortcuts_active()
+            || self.shortcut_change_pending()
             || self.batch_pending
             || self.paste_state.pending()
             || self.paste_state.quick_pending()
@@ -10,7 +11,7 @@ impl ClipboardView {
         {
             return;
         }
-        if self.sequence_hotkey.trim().is_empty() {
+        if self.shortcuts.sequence.trim().is_empty() {
             self.set_feedback_message(
                 tr(
                     self.language,
@@ -74,43 +75,50 @@ impl ClipboardView {
             self.interrupt_paste_except(None);
             return false;
         }
-        if let Some(remaining) = self.paste_state.sequence_remaining() {
-            let message = if self.language == LanguagePreference::English {
-                format!(
-                    "Sequence paste: {remaining} left (advance with {})",
-                    self.sequence_hotkey
-                )
-            } else {
-                format!(
-                    "序列粘贴中：剩余 {remaining} 条（推进键 {}）",
-                    self.sequence_hotkey
-                )
-            };
-            self.set_feedback_message(message);
-            self.is_error = false;
-        }
         cx.notify();
         true
     }
 
-    pub(super) fn sequence_paste_delivered(&mut self, request_id: u64, cx: &mut Context<Self>) {
-        if let Some(total) = self.paste_state.complete_delivery(request_id) {
+    pub(super) fn paste_delivered(&mut self, request_id: u64, cx: &App) {
+        let finished = self.paste_state.complete_delivery(request_id);
+        self.is_error = false;
+        if let Some(total) = finished {
             self.reset_selection();
-            self.set_feedback_message(if self.language == LanguagePreference::English {
-                format!("Sequence paste finished: {total} items")
+            Notice::Paste.show_desktop_notice(
+                if self.language == LanguagePreference::English {
+                    format!("Sequence paste finished: {total} items")
+                } else {
+                    format!("序列粘贴完成，共 {total} 条")
+                },
+                cx,
+            );
+        } else if let Some(remaining) = self.paste_state.sequence_remaining() {
+            let message = if self.language == LanguagePreference::English {
+                format!(
+                    "Sequence paste: {remaining} left (advance with {})",
+                    self.shortcuts.sequence
+                )
             } else {
-                format!("序列粘贴完成，共 {total} 条")
-            });
-            self.is_error = false;
+                format!(
+                    "序列粘贴中：剩余 {remaining} 条（推进键 {}）",
+                    self.shortcuts.sequence
+                )
+            };
+            Notice::Paste.show_desktop_notice(message, cx);
+        } else {
+            Notice::Paste.show_desktop_notice(
+                tr(self.language, "已发送粘贴快捷键", "Paste shortcut sent"),
+                cx,
+            );
         }
-        cx.notify();
     }
 
     pub(super) fn cancel_sequence(&mut self, cx: &mut Context<Self>) {
         if self.paste_state.sequence_remaining().is_some() {
             self.interrupt_paste_except(None);
-            self.set_feedback_message(
-                tr(self.language, "序列粘贴已取消", "Sequence paste cancelled").into(),
+            Notice::Paste.show_desktop_notice(
+                tr(self.language, "序列粘贴已取消", "Sequence paste cancelled"),
+                cx,
             );
             self.is_error = false;
             cx.notify();

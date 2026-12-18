@@ -9,6 +9,8 @@ gpui_kit::assets::icon_assets!(
         ArrowUpToLine,
         Pin,
         PinOff,
+        Funnel,
+        X,
         AlarmClock,
         Bold,
         Italic,
@@ -20,7 +22,54 @@ gpui_kit::assets::icon_assets!(
 );
 gpui_kit::assets::icon_assets!(
     EmptyStateIcons,
-    [Clipboard, ClipboardList, SearchX, Type, Image, Link]
+    [Clipboard, ClipboardList, Type, Image, Link]
+);
+// Settings tiles draw icons outside the default component bundle.
+gpui_kit::assets::icon_assets!(
+    SettingsIcons,
+    [
+        Keyboard,
+        List,
+        LocateFixed,
+        Files,
+        Hash,
+        Pencil,
+        ScrollText,
+        MousePointer,
+        Monitor,
+        Languages,
+        Sparkles,
+        Volume2,
+        VolumeX,
+        Database,
+        Cloud,
+        KeyRound,
+        Ruler,
+        Clock,
+        SlidersHorizontal,
+        Wrench,
+        Shield,
+        Layers,
+        Tags,
+        Zap,
+        Lock,
+        LayoutGrid,
+        Rows3,
+        TextCursorInput,
+        Scan,
+        Timer,
+        AppWindow,
+        ListChecks,
+        Paintbrush,
+        RotateCcw,
+        Droplet,
+        Gauge,
+        ChartColumn,
+        Activity,
+        FolderCog,
+        CloudUpload,
+        CloudDownload
+    ]
 );
 
 struct AppAssets;
@@ -44,6 +93,9 @@ impl AssetSource for AppAssets {
         if let Some(icon) = EmptyStateIcons.load(path)? {
             return Ok(Some(icon));
         }
+        if let Some(icon) = SettingsIcons.load(path)? {
+            return Ok(Some(icon));
+        }
         gpui_kit::assets::Assets.load(path)
     }
 
@@ -51,6 +103,7 @@ impl AssetSource for AppAssets {
         let mut paths = gpui_kit::assets::Assets.list(path)?;
         paths.extend(ActionIcons.list(path)?);
         paths.extend(EmptyStateIcons.list(path)?);
+        paths.extend(SettingsIcons.list(path)?);
         if PIN_BOOKMARK_ASSET.starts_with(path) {
             paths.push(PIN_BOOKMARK_ASSET.into());
         }
@@ -175,7 +228,13 @@ pub fn run(
                 KeyBinding::new("delete", DeleteSelected, Some("HistoryList")),
                 KeyBinding::new("escape", DismissOrHide, Some("ClipboardApp")),
                 KeyBinding::new("ctrl-f", FocusSearch, Some("ClipboardApp")),
-                KeyBinding::new("down", FocusFirstHistoryItem, Some("HistorySearch > Input")),
+                // The source picker embeds a searchable Kit List in the search suffix.
+                // `>` also matches its nested Input; leave navigation to that list.
+                KeyBinding::new(
+                    "down",
+                    FocusFirstHistoryItem,
+                    Some("HistorySearch > Input && !List"),
+                ),
                 KeyBinding::new("down", NextTodo, Some("TodoList")),
                 KeyBinding::new("up", PreviousTodo, Some("TodoList")),
                 KeyBinding::new("enter", EditSelectedTodo, Some("TodoList")),
@@ -213,8 +272,9 @@ pub fn run(
             let tray_enabled = Rc::new(Cell::new(false));
             let exiting = Rc::new(Cell::new(false));
             let smoke_exiting = exiting.clone();
-            tracing::info!(?bounds, hidden = startup.hidden, "Opening main window");
-            if let Err(error) = gpui_kit::open_window(
+            let hidden = startup.hidden;
+            tracing::info!(?bounds, hidden, "Opening main window");
+            let opening = gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
@@ -226,8 +286,8 @@ pub fn run(
                         px(MIN_WINDOW_WIDTH as f32),
                         px(MIN_WINDOW_HEIGHT as f32),
                     )),
-                    focus: !cfg!(windows) && !startup.hidden,
-                    show: !cfg!(windows) && !startup.hidden,
+                    focus: !cfg!(windows) && !hidden,
+                    show: !cfg!(windows) && !hidden,
                     // This non-activating window also clocks native drag following.
                     // Keep demand-driven animation at the display cadence, not the inactive cap.
                     inactive_frame_interval: None,
@@ -239,13 +299,13 @@ pub fn run(
                     ..WindowOptions::default()
                 },
                 cx,
-                |window, cx| {
+                move |window, cx| {
                     window_lifecycle::log_window_geometry(window, cx, "main_created");
                     let view = cx.new(|cx| {
                         ClipboardView::new(
                             service,
                             events,
-                            startup.clone(),
+                            startup,
                             tray_enabled.clone(),
                             exiting.clone(),
                             window,
@@ -261,7 +321,7 @@ pub fn run(
                                 .timer(Duration::from_millis(250))
                                 .await;
                             settings_view.update(cx, |view, cx| {
-                                view.open_settings_window(SettingsPage::Data, cx);
+                                view.open_settings_window(SettingsPage::Storage, cx);
                             });
                         })
                         .detach();
@@ -298,25 +358,26 @@ pub fn run(
                     });
                     view
                 },
-            ) {
-                tracing::error!(error = %format_args!("{error:#}"), "Main window creation failed");
-                *window_error.borrow_mut() =
-                    Some(anyhow::anyhow!("无法创建 ElegantClipboard 窗口：{error:?}"));
-                cx.quit();
-                return;
-            }
-            #[cfg(not(windows))]
-            if !startup.hidden {
-                cx.activate(true);
-            }
-            if smoke_test {
-                cx.spawn(async move |cx| {
+            );
+            cx.spawn(async move |cx| {
+                if let Err(error) = opening.await {
+                    tracing::error!(error = %format_args!("{error:#}"), "Main window creation failed");
+                    *window_error.borrow_mut() =
+                        Some(anyhow::anyhow!("无法创建 ElegantClipboard 窗口：{error:?}"));
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
+                #[cfg(not(windows))]
+                if !hidden {
+                    cx.update(|cx| cx.activate(true));
+                }
+                if smoke_test {
                     cx.background_executor().timer(Duration::from_secs(3)).await;
                     smoke_exiting.set(true);
                     cx.update(|cx| cx.quit());
-                })
-                .detach();
-            }
+                }
+            })
+            .detach();
         });
     let error = startup_error.borrow_mut().take();
     error.map_or(Ok(()), Err)

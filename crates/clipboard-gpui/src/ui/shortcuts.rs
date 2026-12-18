@@ -1,39 +1,92 @@
-use super::shortcut_registration::ShortcutChangeKind;
+use super::shortcut_registration::ShortcutEdit;
 use super::*;
 
-pub(super) struct PasteHotkeyChannels {
-    pub(super) paste_sender: async_channel::Sender<PasteHotkeyEvent>,
-    pub(super) paste_receiver: async_channel::Receiver<PasteHotkeyEvent>,
-    pub(super) sequence_sender: async_channel::Sender<SequenceAdvanceEvent>,
-    pub(super) sequence_receiver: async_channel::Receiver<SequenceAdvanceEvent>,
-    pub(super) result: Result<Option<(PasteHotkeys, Vec<PasteRegistrationWarning>)>, anyhow::Error>,
-}
-
 impl ClipboardView {
-    pub(super) fn refresh_paste_hotkey_registration(&mut self) {
-        if !self.monitoring {
-            self.paste_hotkeys = None;
-            return;
+    pub(super) fn global_shortcuts_active(&self) -> bool {
+        self.global_shortcuts.value
+            && crate::capabilities::global_shortcut_unavailable_reason(self.language).is_none()
+    }
+
+    pub(super) fn can_toggle_global_shortcuts(&self) -> bool {
+        !self.shortcut_change_pending()
+            && !self.translation.saving
+            && crate::capabilities::supports_shortcut_listening(self.language)
+    }
+
+    pub(super) fn set_global_shortcuts_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.save_pending(
+            |this| &mut this.global_shortcuts,
+            self.can_toggle_global_shortcuts(),
+            enabled,
+            Command::SetGlobalShortcutsEnabled,
+            cx,
+        );
+        // The native check item flips before dispatch, even when the save was rejected.
+        if !self.global_shortcuts.pending {
+            let _ = self.refresh_tray_menu();
         }
-        self.paste_hotkeys = None;
-        match PasteHotkeys::start(
-            self.paste_hotkey_sender.clone(),
-            self.sequence_hotkey_sender.clone(),
-            &self.paste_shortcuts,
-            &self.sequence_hotkey,
-            self.quick_paste_enabled,
-            self.paste_slots_allow_repeat(),
-            &self.hotkey_choice,
-        ) {
-            Ok((hotkeys, warnings)) => {
-                self.paste_hotkeys = Some(hotkeys);
-                self.quick_paste_registration_warning =
-                    paste_registration_summary(self.language, &warnings);
+    }
+
+    pub(super) fn apply_global_shortcuts_saved(
+        &mut self,
+        result: Result<bool, String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let previous = self.global_shortcuts.value;
+        self.acknowledge_save(
+            result,
+            |this| &mut this.global_shortcuts,
+            (
+                "保存快捷键监听设置失败",
+                "Failed to save global shortcut setting",
+            ),
+        );
+        if previous != self.global_shortcuts.value {
+            if !self.global_shortcuts.value {
+                self.cancel_sequence(cx);
+                self.paste_state.cancel_quick();
+                self.onboarding_hotkey_used = false;
             }
-            Err(error) => {
-                self.quick_paste_registration_warning = Some(error.to_string());
+            let mut errors = Vec::new();
+            self.refresh_global_shortcuts(&mut errors);
+            if !errors.is_empty() {
+                self.set_feedback_message(errors.join("；"));
                 self.is_error = true;
+            } else {
+                let message = if self.global_shortcuts.value {
+                    tr(
+                        self.language,
+                        "已开启快捷键监听",
+                        "Global shortcuts enabled",
+                    )
+                } else {
+                    tr(
+                        self.language,
+                        "已关闭快捷键监听",
+                        "Global shortcuts disabled",
+                    )
+                };
+                Notice::Shortcuts.show_desktop_notice(message, cx);
             }
+        }
+        if let Err(error) = self.refresh_tray_menu() {
+            tracing::warn!(%error, "Could not update tray shortcuts");
+        }
+        true
+    }
+
+    // Startup and resume register the same keys. Dropping the handles releases
+    // the system registrations without clearing any of the saved bindings.
+    pub(super) fn refresh_global_shortcuts(&mut self, errors: &mut Vec<String>) {
+        if let Err(error) = self.refresh_main_hotkey() {
+            errors.push(error.to_string());
+        }
+        errors.extend(self.refresh_paste_hotkey_registration());
+        if let Err(error) = self
+            .translation
+            .set_shortcut_listening(self.global_shortcuts.value)
+        {
+            errors.push(error.to_string());
         }
     }
 
@@ -48,39 +101,6 @@ impl ClipboardView {
         if self.send(Command::SetPasteDeliveryMode(mode), cx) {
             self.paste_delivery_mode.pending = true;
             cx.notify();
-        }
-    }
-
-    pub(super) fn register_paste_hotkeys(
-        monitoring: bool,
-        slots_enabled: bool,
-        allow_slot_repeat: bool,
-        shortcuts: &PasteShortcutConfig,
-        sequence_hotkey: &str,
-        main_hotkey: &HotkeyPreference,
-    ) -> PasteHotkeyChannels {
-        let (paste_sender, paste_receiver) = async_channel::bounded(16);
-        let (sequence_sender, sequence_receiver) = async_channel::bounded(4);
-        let result = if monitoring {
-            PasteHotkeys::start(
-                paste_sender.clone(),
-                sequence_sender.clone(),
-                shortcuts,
-                sequence_hotkey,
-                slots_enabled,
-                allow_slot_repeat,
-                main_hotkey,
-            )
-            .map(Some)
-        } else {
-            Ok(None)
-        };
-        PasteHotkeyChannels {
-            paste_sender,
-            paste_receiver,
-            sequence_sender,
-            sequence_receiver,
-            result,
         }
     }
 
@@ -100,28 +120,19 @@ impl ClipboardView {
         if self.win_v_replacement {
             return clipboard_platform::win_v::shortcut();
         }
-        &self.hotkey_choice
+        &self.shortcuts.main
     }
 
     pub(super) fn select_hotkey(&mut self, choice: HotkeyPreference, cx: &mut Context<Self>) {
         if self.replaces_win_v() {
             return;
         }
-        if choice != self.hotkey_choice || self.hotkey.is_none() {
-            self.onboarding_hotkey_used = false;
-        }
-        let mut next = self.shortcut_config();
-        next.main = choice;
-        self.begin_shortcut_change(ShortcutChangeKind::Main, next, cx);
+        self.begin_shortcut_change(ShortcutEdit::Main(choice), cx);
     }
 
     pub(super) fn select_sequence_hotkey(&mut self, shortcut: String, cx: &mut Context<Self>) {
         match normalize_paste_shortcut(&shortcut) {
-            Ok(shortcut) => {
-                let mut next = self.shortcut_config();
-                next.sequence = shortcut;
-                self.begin_shortcut_change(ShortcutChangeKind::Sequence, next, cx);
-            }
+            Ok(shortcut) => self.begin_shortcut_change(ShortcutEdit::Sequence(shortcut), cx),
             Err(error) => {
                 self.set_feedback_message(error.to_string());
                 self.is_error = true;
@@ -154,9 +165,7 @@ impl ClipboardView {
         if !self.monitoring {
             return;
         }
-        let mut next = self.shortcut_config();
-        next.quick = enabled;
-        self.begin_shortcut_change(ShortcutChangeKind::Quick, next, cx);
+        self.begin_shortcut_change(ShortcutEdit::Quick(enabled), cx);
     }
 
     pub(super) fn save_paste_shortcut(
@@ -168,7 +177,7 @@ impl ClipboardView {
     ) {
         let next = (|| {
             let normalized = normalize_paste_shortcut(shortcut)?;
-            let mut next = self.paste_shortcuts.clone();
+            let mut next = self.shortcuts.slots.clone();
             next.set_slot(favorite, slot, normalized)?;
             Ok::<_, anyhow::Error>(next)
         })();
@@ -183,22 +192,16 @@ impl ClipboardView {
         }
     }
 
-    pub(super) fn save_paste_shortcuts(
-        &mut self,
-        slots: PasteShortcutConfig,
-        cx: &mut Context<Self>,
-    ) {
+    fn save_paste_shortcuts(&mut self, slots: PasteShortcutConfig, cx: &mut Context<Self>) {
         if self.shortcut_change_pending() {
             return;
         }
         self.paste_shortcut_status = None;
-        let mut next = self.shortcut_config();
-        next.slots = slots;
-        self.begin_shortcut_change(ShortcutChangeKind::Slots, next, cx);
+        self.begin_shortcut_change(ShortcutEdit::Slots(Box::new(slots)), cx);
     }
 
     pub(super) fn disable_paste_shortcut_group(&mut self, favorite: bool, cx: &mut Context<Self>) {
-        let mut next = self.paste_shortcuts.clone();
+        let mut next = self.shortcuts.slots.clone();
         let group = if favorite {
             &mut next.favorites
         } else {
@@ -216,7 +219,7 @@ impl ClipboardView {
     ) {
         if !self.monitoring
             || self.onboarding_visible()
-            || !self.quick_paste_enabled
+            || !self.shortcuts.quick
             || self.shortcut_change_pending()
             || self.paste_hotkeys.is_none()
             || self.paste_state.quick_pending()

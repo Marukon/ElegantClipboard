@@ -10,6 +10,7 @@ pub(super) struct WebDavState {
     pub manual_error: Option<(WebDavAction, String)>,
     pub automatic_error: Option<String>,
     pub restart_needed: bool,
+    valid_server: bool,
     manual: Option<WebDavAction>,
     active: Option<(WebDavAction, bool)>,
 }
@@ -17,6 +18,7 @@ pub(super) struct WebDavState {
 impl WebDavState {
     pub(super) fn new(config: WebDavConfig, last_sync: Option<String>) -> Self {
         Self {
+            valid_server: config.connection.validate_server().is_ok(),
             config,
             last_sync,
             revision: 0,
@@ -37,6 +39,10 @@ impl WebDavState {
     pub(super) fn busy(&self) -> bool {
         self.saving || self.operation().is_some()
     }
+
+    pub(super) fn can_run(&self, action: WebDavAction) -> bool {
+        self.valid_server && !self.busy() && (!action.is_sync() || self.config.enabled)
+    }
 }
 
 impl ClipboardView {
@@ -50,7 +56,7 @@ impl ClipboardView {
     }
 
     pub(super) fn notify_webdav_data_lock(language: LanguagePreference, cx: &App) {
-        Self::show_desktop_notice(
+        Notice::Error.show_desktop_notice(
             tr(
                 language,
                 "WebDAV 同步进行中，请稍后再更改本地数据。",
@@ -76,10 +82,7 @@ impl ClipboardView {
     }
 
     pub(super) fn run_webdav(&mut self, action: WebDavAction, cx: &mut Context<Self>) {
-        if self.webdav.busy()
-            || self.webdav.config.connection.url.is_empty()
-            || (action != WebDavAction::Test && !self.webdav.config.enabled)
-        {
+        if !self.webdav.can_run(action) {
             return;
         }
         match self.service.send(Command::RunWebDav(action)) {
@@ -97,6 +100,7 @@ impl ClipboardView {
         self.webdav.saving = false;
         match result {
             Ok(config) => {
+                self.webdav.valid_server = config.connection.validate_server().is_ok();
                 self.webdav.config = *config;
                 self.webdav.revision += 1;
                 self.webdav.save_error = None;
@@ -128,7 +132,7 @@ impl ClipboardView {
         if !automatic {
             self.webdav.manual = None;
         }
-        if last_sync.is_some() {
+        if action.is_sync() && last_sync.is_some() {
             self.webdav.last_sync = last_sync;
         }
         let report = match result {
@@ -188,6 +192,27 @@ impl ClipboardView {
                     merged
                 }
             }
+            WebDavReport::LegacyCleaned { removed } => {
+                // Only a settings save bumps revision: a cleanup may finish during editing.
+                self.webdav.config.legacy_warning = false;
+                format!(
+                    "{}: {removed}. {}",
+                    tr(language, "已删除旧版文件", "Legacy files deleted"),
+                    tr(
+                        language,
+                        "请手动清空服务器版本历史和回收站。",
+                        "Clear server version history and trash manually.",
+                    )
+                )
+            }
+            WebDavReport::Downloaded { report: None } if action == WebDavAction::ImportLegacy => {
+                tr(
+                    language,
+                    "服务器上没有旧版 WebDAV 快照",
+                    "No legacy WebDAV snapshot on the server",
+                )
+                .to_owned()
+            }
             WebDavReport::Downloaded { report: None } => tr(
                 language,
                 "WebDAV 服务器上还没有快照",
@@ -195,7 +220,7 @@ impl ClipboardView {
             )
             .to_owned(),
         };
-        Self::show_desktop_notice(message, cx);
+        Notice::Activity.show_desktop_notice(message, cx);
         true
     }
 }

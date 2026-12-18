@@ -41,6 +41,7 @@ impl ClipboardView {
                         ],
                         self.theme,
                         pending,
+                        gpui_kit::component::Size::Large,
                         |owner| owner.theme,
                         |owner, theme, cx| {
                             if owner.send(Command::SetTheme(theme), cx) {
@@ -84,6 +85,7 @@ impl ClipboardView {
                             ],
                             self.corner_radius.value,
                             pending,
+                            gpui_kit::component::Size::Large,
                             |owner| owner.corner_radius.value,
                             |owner, radius, cx| {
                                 if owner.send(Command::SetCornerRadius(radius), cx) {
@@ -92,8 +94,7 @@ impl ClipboardView {
                                 }
                             },
                             cx,
-                        )
-                        .when(legacy_radius.is_some(), |tabs| tabs.selected_index(usize::MAX)),
+                        ),
                     )
                     .when_some(legacy_radius, |content, value| {
                         content.child(settings_common::settings_description(
@@ -111,9 +112,9 @@ impl ClipboardView {
             )
             .child(
                 div()
-                    .py_3()
+                    .pt_3()
                     .border_t_1()
-                    .border_b_1()
+                    .when(!cfg!(windows), |row| row.pb_3().border_b_1())
                     .border_color(cx.theme().border)
                     .flex()
                     .items_center()

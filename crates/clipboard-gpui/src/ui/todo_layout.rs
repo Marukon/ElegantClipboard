@@ -2,6 +2,7 @@ use super::*;
 use std::ops::Range;
 
 const SECTION_HEIGHT: f32 = 30.;
+const FOOTER_HEIGHT: f32 = visual::CONTROL_HEIGHT_LARGE + visual::SPACE_6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TodoSection {
@@ -26,6 +27,7 @@ pub(super) struct TodoListLayout {
     pub sizes: Rc<Vec<gpui_kit::Size<Pixels>>>,
     pub offsets: Vec<Pixels>,
     pub drag_offsets: Vec<Pixels>,
+    pub expanded_body_bounds: Option<Bounds<Pixels>>,
     // Pinned then unpinned within each status section.
     order_ends: [usize; 4],
     order_sources: [Vec<usize>; 4],
@@ -78,6 +80,10 @@ impl MemoCardLayout {
 }
 
 impl TodoListLayout {
+    pub(super) fn content_height(&self) -> Pixels {
+        self.offsets.last().copied().unwrap_or_default() + px(FOOTER_HEIGHT)
+    }
+
     pub fn invalidate_filter(&mut self) {
         self.filter_dirty = true;
     }
@@ -294,10 +300,7 @@ impl ClipboardView {
             drag_offsets.push(drag_top);
         }
         // A non-card footer preserves clearance without extending a draggable row.
-        sizes.push(size(
-            px(0.),
-            px(visual::CONTROL_HEIGHT_LARGE + visual::SPACE_6),
-        ));
+        sizes.push(size(px(0.), px(FOOTER_HEIGHT)));
         layout.sizes = Rc::new(sizes);
         layout.heights_dirty = false;
         layout.offsets = offsets;
@@ -315,7 +318,8 @@ impl ClipboardView {
             self.drag_motion = DragMotionState::default();
             self.todo_drop_target = None;
         }
-        if projection_changed || style_changed {
+        if projection_changed || style_changed || expansion_changed {
+            self.list_smooth_scroll.reset();
             self.todo_move_offsets.clear();
         }
     }

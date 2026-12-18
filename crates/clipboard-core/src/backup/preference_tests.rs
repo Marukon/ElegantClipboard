@@ -8,7 +8,6 @@ fn backup_roundtrips_all_non_default_preferences() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let history = History::open(dir.path().join("source.db"))?;
     let preferences = Preferences::new(&history.db);
-    assert!(preferences.snapshot()?.panel_keyboard_capture);
     let mut expected = PreferenceSnapshot {
         theme: ThemePreference::Dark,
         theme_color: ThemeColor::VibrantOrange,
@@ -23,12 +22,14 @@ fn backup_roundtrips_all_non_default_preferences() -> Result<()> {
             preview_font_size: 13,
         },
         language: LanguagePreference::English,
+        global_shortcuts_enabled: false,
         hotkey: HotkeyPreference::Shortcut("Ctrl+Shift+F8".into()),
-        panel_keyboard_capture: false,
+        panel_keyboard_capture: !preferences.panel_keyboard_capture()?,
         paused: true,
         window_size: Some(WindowSizePreference::new(900, 700).unwrap()),
         persist_window_size: true,
         auto_reset_state: true,
+        drag_auto_hide: true,
         search_auto_focus: true,
         search_auto_clear: false,
         paste_close_window: false,
@@ -60,6 +61,7 @@ fn backup_roundtrips_all_non_default_preferences() -> Result<()> {
             card_density: CardDensity::Spacious,
             card_max_lines: 5,
             pin_marker_style: PinMarkerStyle::FoldedCorner,
+            action_bar_position: CardActionBarPosition::TopRight,
             show_time: false,
             time_format: TimeFormat::Relative,
             show_char_count: false,
@@ -73,6 +75,26 @@ fn backup_roundtrips_all_non_default_preferences() -> Result<()> {
             copy_timing: SoundTiming::AfterSuccess,
             paste_enabled: true,
             paste_timing: SoundTiming::AfterSuccess,
+        },
+        notifications: NotificationPreference {
+            enabled: false,
+            copy: false,
+            paste: false,
+            activity: false,
+            errors: false,
+            reminders: false,
+            startup: false,
+            capture: false,
+            shortcuts: false,
+            deletion: false,
+            export: false,
+            translation: false,
+            updates: false,
+            style: NotificationStyle::Detailed,
+            position: NotificationPosition::BottomRight,
+            corner_radius: NotificationCorner::Card,
+            duration_secs: 5,
+            mouse_passthrough: false,
         },
         todo: TodoPreference {
             enabled: false,
@@ -117,12 +139,14 @@ fn backup_roundtrips_all_non_default_preferences() -> Result<()> {
     preferences.set_card_corner(expected.card_corner)?;
     preferences.set_fonts(expected.fonts.clone())?;
     preferences.set_language(expected.language)?;
+    preferences.set_global_shortcuts_enabled(expected.global_shortcuts_enabled)?;
     preferences.set_hotkey(expected.hotkey.clone())?;
     preferences.set_panel_keyboard_capture(expected.panel_keyboard_capture)?;
     preferences.set_capture_paused(expected.paused)?;
     preferences.set_window_size(expected.window_size.unwrap())?;
     preferences.set_persist_window_size(expected.persist_window_size)?;
     preferences.set_auto_reset_state(expected.auto_reset_state)?;
+    preferences.set_drag_auto_hide(expected.drag_auto_hide)?;
     preferences.set_search_auto_focus(expected.search_auto_focus)?;
     preferences.set_search_auto_clear(expected.search_auto_clear)?;
     preferences.set_paste_close_window(expected.paste_close_window)?;
@@ -139,6 +163,7 @@ fn backup_roundtrips_all_non_default_preferences() -> Result<()> {
     preferences.set_hover_preview(expected.hover_preview)?;
     preferences.set_display(expected.display)?;
     preferences.set_audio(expected.audio)?;
+    preferences.set_notifications(expected.notifications)?;
     preferences.set_todo_preference(expected.todo)?;
     history.save_retention(expected.retention, true, &dir.path().join("images"))?;
     preferences.set_monitor_types(expected.monitor_types)?;
@@ -176,7 +201,12 @@ fn exported_settings_exclude_unknown_and_obsolete_keys_without_mutating_source()
     history.db.write_connection().lock().execute_batch(
         "INSERT INTO settings (key, value) VALUES
          ('secret_token', 'private'), ('gpui_toolbar', 'obsolete'),
-         ('gpui_hostile_unknown', 'untrusted')",
+         ('gpui_hostile_unknown', 'untrusted'),
+         ('webdav_password', 'secret-from-an-unmigrated-profile');
+         PRAGMA secure_delete = OFF;
+         INSERT INTO settings (key, value)
+         VALUES ('translate_google_api_key', 'previously-cleared-secret' || hex(zeroblob(8192)));
+         DELETE FROM settings WHERE key = 'translate_google_api_key';",
     )?;
     let backup = dir.path().join("preferences.zip");
     history.export_backup(&backup)?;
@@ -186,6 +216,17 @@ fn exported_settings_exclude_unknown_and_obsolete_keys_without_mutating_source()
         &mut archive.by_name("clipboard.db")?,
         &mut File::create(&snapshot_path)?,
     )?;
+    let snapshot_bytes = std::fs::read(&snapshot_path)?;
+    for secret in [
+        "secret-from-an-unmigrated-profile",
+        "previously-cleared-secret",
+    ] {
+        assert!(
+            !snapshot_bytes
+                .windows(secret.len())
+                .any(|w| w == secret.as_bytes())
+        );
+    }
     let snapshot = Connection::open(snapshot_path)?;
     let unknown_count = |connection: &Connection| -> rusqlite::Result<i64> {
         connection.query_row(

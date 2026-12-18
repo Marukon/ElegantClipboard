@@ -1,4 +1,6 @@
 //! Shared spacing, control sizing and motion for the native UI.
+pub(crate) mod segmented;
+
 use clipboard_core::preferences::CardDensity;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::*;
@@ -16,13 +18,11 @@ pub const SPACE_6: f32 = 24.;
 pub const CONTROL_HEIGHT: f32 = 32.;
 pub const CONTROL_HEIGHT_LARGE: f32 = 36.;
 pub const CONTROL_HEIGHT_COMPACT: f32 = 28.;
+pub const DROPDOWN_ROW_GAP: f32 = 2.;
 
-/// Font-size spinbutton: `[-]` + three digits + `px` + `[+]`.
-pub const FONT_SIZE_STEPPER_WIDTH: f32 = 128.;
 pub const TEXT_SMALL: f32 = 12.;
 pub const TEXT_BODY: f32 = 14.;
 pub const TEXT_DIALOG: f32 = 16.;
-pub const TEXT_TITLE: f32 = 18.;
 pub const ICON_SMALL: f32 = 14.;
 pub const ICON_SIZE: f32 = 16.;
 pub const BORDER_WIDTH: f32 = 1.;
@@ -35,6 +35,16 @@ pub const COPY_LINE_HEIGHT: f32 = 1.6;
 
 pub fn popover_shadow() -> Vec<BoxShadow> {
     vec![BoxShadow::new(px(0.), px(2.), hsla(0., 0., 0., 0.2)).blur_radius(px(12.))]
+}
+
+/// A soft downward shadow and a tighter edge for custom-radius surfaces.
+/// Leave three blur radii to the native boundary to avoid a rectangular cutoff.
+pub fn notification_shadow(dark: bool) -> Vec<BoxShadow> {
+    let ambient = if dark { 0.32 } else { 0.16 };
+    vec![
+        BoxShadow::new(px(0.), px(8.), hsla(0., 0., 0., ambient)).blur_radius(px(5.)),
+        BoxShadow::new(px(0.), px(2.), hsla(0., 0., 0., 0.13)).blur_radius(px(4.)),
+    ]
 }
 
 pub fn control_shadow() -> Vec<BoxShadow> {
@@ -57,56 +67,9 @@ pub const FILE_THUMBNAIL_WIDTH: f32 = 48.;
 pub const FILE_THUMBNAIL_HEIGHT: f32 = 36.;
 /// Height of the 7-day history bar chart on the Data settings page.
 pub const DAILY_CHART_HEIGHT: f32 = 152.;
-/// Narrow columns across a text card. 14px UI text fits about 44 ASCII
-/// characters, or 22 full-width characters, before it wraps.
-pub const TEXT_COLUMNS_PER_LINE: usize = 44;
 
-/// Preview lines are a cap. Narrow characters must not be counted as full-width,
-/// or a two-line key reserves a blank third line.
-pub fn capped_preview_lines(text: &str, max_lines: u8, columns_per_line: usize) -> u8 {
-    let max_lines = usize::from(max_lines.max(1));
-    let per_line = columns_per_line.max(1);
-    let mut lines = 1;
-    let mut columns = 0;
-    for ch in text.chars() {
-        if lines >= max_lines {
-            break;
-        }
-        if ch == '\n' {
-            lines += 1;
-            columns = 0;
-        } else {
-            let width = column_width(ch);
-            if columns != 0 && columns + width > per_line {
-                lines += 1;
-                columns = 0;
-            }
-            columns += width;
-        }
-    }
-    lines as u8
-}
-
-fn column_width(ch: char) -> usize {
-    match ch {
-        '\n' | '\r' => 0,
-        ch if is_full_width(ch) => 2,
-        _ => 1,
-    }
-}
-
-fn is_full_width(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{1100}'..='\u{115F}'
-            | '\u{2E80}'..='\u{A4CF}'
-            | '\u{AC00}'..='\u{D7A3}'
-            | '\u{F900}'..='\u{FAFF}'
-            | '\u{FE10}'..='\u{FE6F}'
-            | '\u{FF01}'..='\u{FF60}'
-            | '\u{FFE0}'..='\u{FFE6}'
-            | '\u{1F300}'..='\u{1FAFF}'
-    )
+pub fn history_body_width(viewport: Pixels, density: CardDensity) -> Pixels {
+    (viewport - px(2. * (PAGE_PADDING + BORDER_WIDTH + card_padding(density)))).max(px(1.))
 }
 
 pub fn row_height_for_body(density: CardDensity, body_height: f32) -> f32 {
@@ -150,8 +113,23 @@ pub fn thumbnail_size(density: CardDensity) -> (f32, f32) {
         CardDensity::Spacious => (140., 88.),
     }
 }
+
 /// GPUI Kit's medium segmented tabs use `text_sm` (0.875 rem).
 pub(crate) const FILTER_LABEL_SIZE: Rems = rems(0.875);
+
+/// GPUI Kit 1.0 sizes segmented rails, gaps and label padding in rem.
+pub(crate) const SEGMENTED_RAIL_INSET: Rems = rems(0.25);
+pub(crate) const SEGMENTED_TAB_GAP: Rems = rems(0.125);
+pub(crate) const SEGMENTED_MEDIUM_PADDING: Rems = rems(0.75);
+pub(crate) const SEGMENTED_LARGE_PADDING: Rems = rems(1.);
+
+pub(crate) fn segmented_rail_chrome(tabs: usize, rem: Pixels) -> Pixels {
+    (SEGMENTED_RAIL_INSET * 2. + SEGMENTED_TAB_GAP * tabs.saturating_sub(1) as f32).to_pixels(rem)
+}
+
+pub(crate) fn segmented_label_padding(padding_x: Rems, rem: Pixels) -> Pixels {
+    (padding_x * 2.).to_pixels(rem)
+}
 
 pub(crate) fn toolbar_text_width(
     text: SharedString,
@@ -491,26 +469,13 @@ mod color_transition_tests {
 
 #[cfg(test)]
 mod card_height_tests {
-    use super::{
-        CardDensity, FILE_THUMBNAIL_HEIGHT, TEXT_COLUMNS_PER_LINE, capped_preview_lines,
-        row_height, row_height_for_body,
-    };
+    use super::{CardDensity, FILE_THUMBNAIL_HEIGHT, row_height, row_height_for_body};
 
     #[test]
     fn unused_preview_lines_do_not_stretch_the_card() {
         let density = CardDensity::Standard;
         assert!(row_height(density, 1) < row_height(density, 2));
         assert!(row_height(density, 2) < row_height(density, 3));
-        assert_eq!(capped_preview_lines("只有一行", 3, 24), 1);
-        assert_eq!(capped_preview_lines("第一行\n第二行", 3, 24), 2);
-        assert_eq!(capped_preview_lines("一\n二\n三\n四", 3, 24), 3);
-        let narrow = "n".repeat(62);
-        assert_eq!(capped_preview_lines(&narrow, 3, TEXT_COLUMNS_PER_LINE), 2);
-        assert_eq!(
-            capped_preview_lines(&"字".repeat(23), 3, TEXT_COLUMNS_PER_LINE),
-            2
-        );
-        assert_eq!(capped_preview_lines("abcdefgh\nx", 3, 5), 3);
         assert!(row_height_for_body(density, FILE_THUMBNAIL_HEIGHT) < row_height(density, 3));
     }
 }
@@ -524,5 +489,50 @@ mod group_select_width_tests {
         assert_eq!(group_select_width(420., 56.), group_select_width(320., 56.));
         assert_eq!(group_select_width(320., 400.), 128.);
         assert_eq!(group_select_width(560., 400.), 160.);
+    }
+}
+
+#[cfg(test)]
+mod segmented_metrics_tests {
+    use super::{
+        SEGMENTED_LARGE_PADDING, SEGMENTED_MEDIUM_PADDING, segmented_label_padding,
+        segmented_rail_chrome,
+    };
+    use gpui_kit::px;
+
+    #[test]
+    fn segmented_rail_chrome_tracks_rem_size() {
+        for (rem, tabs, expected) in [
+            (12., 6, 13.5),
+            (12., 4, 10.5),
+            (14., 6, 15.75),
+            (14., 4, 12.25),
+            (18., 6, 20.25),
+            (18., 4, 15.75),
+        ] {
+            assert_eq!(
+                segmented_rail_chrome(tabs, px(rem)),
+                px(expected),
+                "rem={rem}, tabs={tabs}"
+            );
+        }
+    }
+
+    #[test]
+    fn segmented_label_padding_tracks_rem_size() {
+        for (rem, padding, expected) in [
+            (12., SEGMENTED_MEDIUM_PADDING, 18.),
+            (12., SEGMENTED_LARGE_PADDING, 24.),
+            (14., SEGMENTED_MEDIUM_PADDING, 21.),
+            (14., SEGMENTED_LARGE_PADDING, 28.),
+            (18., SEGMENTED_MEDIUM_PADDING, 27.),
+            (18., SEGMENTED_LARGE_PADDING, 36.),
+        ] {
+            assert_eq!(
+                segmented_label_padding(padding, px(rem)),
+                px(expected),
+                "rem={rem}, padding={padding:?}"
+            );
+        }
     }
 }

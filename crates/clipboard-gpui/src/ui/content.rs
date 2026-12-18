@@ -94,11 +94,13 @@ impl ClipboardView {
             .w_full()
             .child(
                 div()
+                    .w_full()
                     .px(px(PAGE_PADDING))
                     .pb(px(visual::SPACE_2))
                     .flex_none()
                     .child(
                         div()
+                            .w_full()
                             .relative()
                             .key_context("HistorySearch")
                             .on_action(cx.listener(
@@ -112,7 +114,12 @@ impl ClipboardView {
                                         if event.button == MouseButton::Left {
                                             // Preserve Kit's own caret placement, even when it
                                             // consumes the press before the bubble phase.
-                                            cx.defer_in(window, Self::focus_search_for_input);
+                                            cx.defer_in(window, |this, window, cx| {
+                                                // An embedded picker owns its own search input.
+                                                if !this.source_picker.is_open() {
+                                                    this.focus_search_for_input(window, cx);
+                                                }
+                                            });
                                         }
                                     },
                                 ))
@@ -121,7 +128,9 @@ impl ClipboardView {
                                 container.on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                                        this.focus_search_for_input(window, cx);
+                                        if !this.source_picker.is_open() {
+                                            this.focus_search_for_input(window, cx);
+                                        }
                                     }),
                                 )
                             })
@@ -202,27 +211,30 @@ impl ClipboardView {
     }
 
     fn render_filter_toolbar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let group = (!self.todos_open).then(|| self.render_group_select(window, cx));
-        let mut category_space = window.viewport_size().width - px(PAGE_PADDING * 2.);
-        if let Some((width, _)) = &group {
-            category_space -= *width + px(visual::SPACE_2);
+        let available = window.viewport_size().width - px(PAGE_PADDING * 2.);
+        let row = h_flex().w_full().gap(px(visual::SPACE_2));
+        if self.todos_open {
+            return row.child(self.render_category_filter(available, window, cx));
         }
-        div()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(px(visual::SPACE_2))
-            .child(self.render_category_filter(category_space, window, cx))
-            .when_some(group, |row, (width, trigger)| {
-                row.child(div().ml_auto().w(width).flex_none().child(trigger))
-            })
+
+        let (group_width, group) = self.render_group_select(window, cx);
+        let category_width = available - group_width - px(visual::SPACE_2);
+        row.child(self.render_category_filter(category_width, window, cx))
+            .child(div().w(group_width).flex_none().child(group))
+    }
+
+    fn mode_button(id: impl Into<ElementId>) -> Button {
+        let inner = visual::CONTROL_HEIGHT - 2. * (visual::SPACE_1 + visual::BORDER_WIDTH);
+        Button::new(id).small().h(px(inner))
     }
 
     fn render_batch_strip(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let can_merge_or_sequence =
             self.selected_ids.len() >= 2 && !self.batch_pending && !self.paste_state.pending();
-        let sequence_hotkey_off = self.sequence_hotkey.trim().is_empty();
+        let sequence_hotkey_off = self.shortcuts.sequence.trim().is_empty();
+        let listening = self.global_shortcuts_active();
         let sequence_ready = can_merge_or_sequence
+            && listening
             && self.paste_state.target().is_some()
             && self._tray.is_some()
             && !sequence_hotkey_off;
@@ -231,7 +243,13 @@ impl ClipboardView {
         } else {
             tr(self.language, "合并复制", "Merge copy")
         };
-        let sequence_hint = if sequence_hotkey_off {
+        let sequence_hint = if !listening {
+            tr(
+                self.language,
+                "请先开启快捷键监听",
+                "Enable global shortcuts first",
+            )
+        } else if sequence_hotkey_off {
             tr(
                 self.language,
                 "序列粘贴需要先在快捷键设置中启用推进键",
@@ -242,12 +260,11 @@ impl ClipboardView {
         };
         let sequence_status = self.paste_state.sequence_remaining().map(|remaining| {
             if self.language == LanguagePreference::English {
-                format!("{remaining} left · {}", self.sequence_hotkey)
+                format!("{remaining} left · {}", self.shortcuts.sequence)
             } else {
-                format!("剩 {remaining} · {}", self.sequence_hotkey)
+                format!("剩 {remaining} · {}", self.shortcuts.sequence)
             }
         });
-        let button_height = visual::CONTROL_HEIGHT - 2. * (visual::SPACE_1 + visual::BORDER_WIDTH);
         // Keep room for both four-character labels at the minimum window width.
         let (button_min_width, button_padding) = if window.viewport_size().width < px(400.) {
             let padding = if window.rem_size() > px(visual::TEXT_BODY) {
@@ -263,10 +280,8 @@ impl ClipboardView {
             )
         };
         let button = |id, label: &'static str| {
-            Button::new(id)
+            Self::mode_button(id)
                 .outline()
-                .small()
-                .h(px(button_height))
                 .min_w(px(button_min_width))
                 .px(px(button_padding))
                 .label(label)
@@ -326,8 +341,7 @@ impl ClipboardView {
                     })),
             );
         let mut strip = Self::mode_chrome_strip(cx)
-            .p(px(visual::SPACE_1))
-            .h(px(visual::CONTROL_HEIGHT))
+            .px(px(visual::SPACE_1))
             .gap(px(visual::SPACE_1))
             .child(exit)
             .child(invert);
@@ -353,8 +367,7 @@ impl ClipboardView {
                     .items_center()
                     .gap(px(visual::SPACE_2))
                     .child(
-                        Button::new("move-group-cancel")
-                            .small()
+                        Self::mode_button("move-group-cancel")
                             .ghost()
                             .label(tr(self.language, "取消", "Cancel"))
                             .disabled(self.group_move_pending)
@@ -370,8 +383,7 @@ impl ClipboardView {
                             .child(tr(self.language, "移至", "Move to")),
                     )
                     .child(
-                        Button::new("move-group-default")
-                            .small()
+                        Self::mode_button("move-group-default")
                             .outline()
                             .label(tr(self.language, "默认分组", "Default"))
                             .disabled(self.group_move_pending || self.history.group_id().is_none())
@@ -381,8 +393,7 @@ impl ClipboardView {
                     )
                     .children(self.groups.iter().map(|group| {
                         let target = Some(group.id);
-                        Button::new(("move-group", group.id as usize))
-                            .small()
+                        Self::mode_button(("move-group", group.id as usize))
                             .outline()
                             .label(group.name.clone())
                             .disabled(self.group_move_pending || self.history.group_id() == target)
@@ -409,8 +420,7 @@ impl ClipboardView {
                     }),
             )
             .child(
-                Button::new("locate-previous")
-                    .small()
+                Self::mode_button("locate-previous")
                     .outline()
                     .label(tr(self.language, "上一个", "Previous"))
                     .disabled(position <= 1)
@@ -419,8 +429,7 @@ impl ClipboardView {
                     })),
             )
             .child(
-                Button::new("locate-next")
-                    .small()
+                Self::mode_button("locate-next")
                     .outline()
                     .label(tr(self.language, "下一个", "Next"))
                     .disabled(position >= total)
@@ -433,7 +442,7 @@ impl ClipboardView {
     fn mode_chrome_strip(cx: &App) -> Div {
         div()
             .w_full()
-            .min_h(px(visual::CONTROL_HEIGHT))
+            .h(px(visual::CONTROL_HEIGHT))
             .px(px(visual::SPACE_2))
             .py(px(visual::SPACE_1))
             .rounded(cx.theme().radius)

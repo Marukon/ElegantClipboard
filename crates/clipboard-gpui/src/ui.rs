@@ -4,6 +4,8 @@ mod content;
 mod content_editor;
 mod copy_flash;
 mod data_import;
+mod desktop_notice;
+mod desktop_popup;
 mod diagnostics_events;
 mod drag;
 mod drag_visual;
@@ -62,10 +64,13 @@ mod settings_capture_formats;
 mod settings_common;
 mod settings_data;
 mod settings_display;
+mod settings_fields;
 mod settings_fonts;
 mod settings_general;
 mod settings_hover;
+mod settings_kit;
 mod settings_layout;
+mod settings_notifications;
 mod settings_positioning;
 mod settings_quick_paste;
 mod settings_retention;
@@ -80,6 +85,7 @@ mod shortcut_events;
 mod shortcut_labels;
 mod shortcut_registration;
 mod shortcuts;
+mod source_filter;
 mod startup;
 pub mod startup_import;
 mod storage;
@@ -108,6 +114,7 @@ mod window_show;
 
 pub use startup::run;
 
+use desktop_notice::Notice;
 use file_cards::{FileCardInfo, image_file_dimensions, image_file_record, single_file_image_path};
 use navigation::{history_top_row, show_history_scroll_to_top};
 use presentation::{
@@ -222,7 +229,6 @@ gpui_kit::actions!(
 #[cfg(any(windows, target_os = "linux"))]
 gpui_kit::actions!(history, [ActivateSearchInput]);
 
-#[derive(Clone)]
 struct StartupMode {
     monitoring: bool,
     hidden: bool,
@@ -233,6 +239,11 @@ struct StartupMode {
 #[derive(Clone)]
 struct HistoryDrag {
     id: i64,
+    /// Zero for the normal reorder/favorite gesture; otherwise export selected rows only.
+    batch_count: usize,
+    files_only: Cell<bool>,
+    #[cfg(target_os = "linux")]
+    wayland_files: std::cell::OnceCell<Rc<clipboard_platform::drag_types::WaylandFiles>>,
     pinned: bool,
     favorite_only: bool,
     group_id: Option<i64>,
@@ -332,6 +343,7 @@ struct ClipboardView {
     _key_intercept_events: Task<()>,
     exiting: Rc<Cell<bool>>,
     history: HistoryState,
+    source_picker: source_filter::SourcePicker,
     file_card_info: HashMap<i64, FileCardInfo>,
     file_card_checked: HashMap<i64, String>,
     groups: Vec<Group>,
@@ -388,9 +400,9 @@ struct ClipboardView {
     editor_discard_open: bool,
     note_input: Entity<InputState>,
     note_original: Option<Rope>,
-    note_save_pending: bool,
+    note_save_pending: Option<Rope>,
     editor_source_hash: Option<String>,
-    editor_save_pending: bool,
+    editor_save_pending: Option<Rope>,
     editor_error: Option<String>,
     /// 可见区及预取区的图片路径，另保留拖动和悬停预览使用的资源。
     rendered_images: HashSet<PathBuf>,
@@ -423,6 +435,7 @@ struct ClipboardView {
     // A new query can be pending while the previous snapshot is still drawable.
     history_search: SharedString,
     row_search: SharedString,
+    history_layout: history_geometry::HistoryLayout,
     row_sizes: Rc<Vec<gpui_kit::Size<Pixels>>>,
     row_offsets: Vec<Pixels>,
     monitoring: bool,
@@ -452,14 +465,9 @@ struct ClipboardView {
     window_effect: PendingPref<WindowEffectPreference>,
     language: LanguagePreference,
     language_pending: bool,
-    hotkey_choice: HotkeyPreference,
-    hotkey_pending: bool,
+    global_shortcuts: PendingPref<bool>,
+    shortcuts: shortcut_registration::ShortcutConfig,
     shortcut_change: Option<shortcut_registration::ShortcutChange>,
-    quick_paste_enabled: bool,
-    quick_paste_pending_setting: bool,
-    quick_paste_registration_warning: Option<String>,
-    paste_shortcuts: PasteShortcutConfig,
-    paste_shortcuts_pending: Option<PasteShortcutConfig>,
     paste_shortcut_status: Option<(String, bool)>,
     autostart: PendingPref<bool>,
     data_size: Option<DataSizeInfo>,
@@ -477,6 +485,7 @@ struct ClipboardView {
     /// Skip saving size after an automatic work-area fit on show.
     suppress_window_size_persist: bool,
     auto_reset_state: PendingPref<bool>,
+    drag_auto_hide: PendingPref<bool>,
     search_auto_focus: PendingPref<bool>,
     search_auto_clear: PendingPref<bool>,
     panel_keyboard_capture: PendingPref<bool>,
@@ -489,6 +498,8 @@ struct ClipboardView {
     display: PendingPref<DisplayPreference>,
     todo_preference: PendingPref<TodoPreference>,
     audio: PendingPref<AudioPreference>,
+    notifications: PendingPref<clipboard_core::preferences::NotificationPreference>,
+    notification_error: Option<String>,
     retention: PendingPref<clipboard_core::retention::RetentionPolicy>,
     retention_saved: bool,
     diagnostics_enabled: PendingPref<bool>,
@@ -505,10 +516,8 @@ struct ClipboardView {
     last_window_size: Option<WindowSizePreference>,
     paste_state: paste_coordinator::PasteCoordinator,
     paste_delivery_task: Option<Task<()>>,
-    sequence_hotkey: String,
     /// 多选切换快捷键；空串停用。
     batch_hotkey: PendingPref<String>,
-    sequence_hotkey_pending: bool,
     reorder_pending: bool,
     drop_target: Option<DropTarget>,
     drag_motion: DragMotionState,
@@ -521,7 +530,6 @@ struct ClipboardView {
     card_drag_direction: i8,
     external_drag: Option<external_drag::CardDragSession>,
     drag_preview_window: Option<WindowHandle<external_drag::DragPreview>>,
-    drag_preparation: Option<external_drag::DragPreparation>,
     drag_snapshots: history_events::DeferredSnapshots,
     drag_deleted_ids: HashSet<i64>,
     drag_viewport: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -544,18 +552,17 @@ struct ClipboardView {
     window_size_task: Option<Task<()>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsPage {
     General,
     Shortcuts,
-    Display,
-    Todos,
-    Theme,
-    Data,
-    WebDav,
     Translation,
-    AppFilter,
-    Audio,
+    Notifications,
+    Appearance,
+    List,
+    Capture,
+    Storage,
+    Sync,
     About,
 }
 
@@ -576,23 +583,23 @@ struct SettingsWindowView {
     _owner_subscription: Subscription,
     _owner_release_subscription: Subscription,
     language: LanguagePreference,
-    page: SettingsPage,
+    navigation: Entity<gpui_kit::component::setting::SettingsState>,
+    _navigation_subscription: Subscription,
     webdav: settings_webdav::WebDavForm,
     translation: settings_translation::TranslationForm,
     shortcut_input: Option<Entity<InputState>>,
     shortcut_editing: Option<ShortcutTarget>,
+    shortcut_edit_focus: Option<FocusHandle>,
     shortcut_capture_focus: FocusHandle,
     shortcut_recording: bool,
     shortcut_capture_error: Option<String>,
-    recent_shortcuts_expanded: bool,
-    favorite_shortcuts_expanded: bool,
     app_filter_input: Entity<InputState>,
     _app_filter_input_subscription: Subscription,
     retention_days_input: Entity<InputState>,
     retention_count_input: Entity<InputState>,
     retention_error: Option<String>,
-    preview_lines: settings_window::BoundedNumberInput,
-    window_opacity: settings_window::BoundedSlider,
+    preview_lines: settings_window::NumberSlider,
+    window_opacity: settings_window::opacity::OpacitySlider,
     ui_font_size: settings_window::BoundedNumberInput,
     card_font_size: settings_window::BoundedNumberInput,
     preview_font_size: settings_window::BoundedNumberInput,
@@ -600,11 +607,13 @@ struct SettingsWindowView {
     card_font_select: Entity<settings_fonts::FontSelectState>,
     preview_font_select: Entity<settings_fonts::FontSelectState>,
     _font_select_subscriptions: (Subscription, Subscription, Subscription),
-    hover_delay: settings_window::BoundedNumberInput,
-    hover_zoom: settings_window::BoundedNumberInput,
-    app_picker_open: bool,
+    hover_delay: settings_window::NumberSlider,
+    hover_zoom: settings_window::NumberSlider,
+    accent: theme_color::AccentPicker,
+    hover_choices: settings_hover::HoverChoices,
+    shortcut_tables: settings_shortcuts::ShortcutTables,
+    filter_controls: settings_app_filter::FilterControls,
     app_filter_error: bool,
-    capture_formats_expanded: bool,
     capture_format_input: Entity<InputState>,
     _capture_format_input_subscription: Subscription,
     capture_format_error: Option<settings_capture_formats::CaptureFormatInputError>,
@@ -626,12 +635,4 @@ enum Overlay {
     GroupMove,
     GroupEditor,
     BatchMode,
-}
-
-/// 音效设置的通道：复制与粘贴音效共用同一套界面，仅 id、
-/// 字段与试听音不同。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SoundChannel {
-    Copy,
-    Paste,
 }

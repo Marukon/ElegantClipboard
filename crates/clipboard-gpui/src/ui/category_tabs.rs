@@ -5,7 +5,7 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 
 /// 分类标签的静态描述：(筛选值, 中文, 英文显示名, 英文无障碍名)。
 /// 「收藏」用 `None` 与 `favorites` 开关配对，且无障碍名更长（Favorites vs Favs）。
-/// 主窗口工具栏的可见标签与设置页可见性复选框共用同一份文案。
+/// 主窗口工具栏的可见标签与设置页的多选按钮共用同一份文案。
 pub(super) const CATEGORY_TAB_SPECS: &[(Option<ContentCategory>, &str, &str, &str)] = &[
     (Some(ContentCategory::All), "全部", "All", "All"),
     (None, "收藏", "Favs", "Favorites"),
@@ -77,29 +77,28 @@ impl ClipboardView {
         let tabs = self.toolbar_tabs();
         let active = self.toolbar_tab_index(&tabs);
         let language = self.language;
-        // Kit's medium segmented rail has two 4px insets, 2px gaps and
-        // 12px on either side of each label.
-        let slot = (available - px(8. + 2. * (tabs.len() - 1) as f32)) / tabs.len() as f32;
+        let rem = visual::segmented::REM;
+        let slot = (available - visual::segmented_rail_chrome(tabs.len(), rem)) / tabs.len() as f32;
         let font_size = visual::FILTER_LABEL_SIZE.to_pixels(window.rem_size());
+        let label_padding = visual::segmented_label_padding(visual::SEGMENTED_MEDIUM_PADDING, rem);
         let fits = tabs.iter().all(|&tab| {
             let (label, _) = Self::toolbar_tab_text(tab, language);
-            visual::toolbar_text_width(label.into(), font_size, window, cx) + px(24.) <= slot
+            visual::toolbar_text_width(label.into(), font_size, window, cx) + label_padding <= slot
         });
         let filter = if fits {
             TabBar::new("history-category-tabs")
                 .w_full()
-                .segmented()
                 .h(px(visual::CONTROL_HEIGHT))
                 .max_width(slot)
-                .last_empty_space(div().w_0())
                 .selected_index(active)
                 .children(tabs.iter().map(|&tab| {
                     let (label, accessible) = Self::toolbar_tab_text(tab, language);
                     Tab::new()
                         .min_w_0()
                         .w(slot)
-                        .label(label)
+                        .h(px(visual::CONTROL_HEIGHT))
                         .aria_label(accessible)
+                        .child(visual::segmented::label(label, font_size))
                         .flex_1()
                 }))
                 .on_click(cx.listener(move |this, index: &usize, window, cx| {
@@ -107,14 +106,25 @@ impl ClipboardView {
                         this.select_toolbar_tab(tab, window, cx);
                     }
                 }))
-                .into_any_element()
+                .map(visual::segmented::render)
         } else {
             let (label, accessible) = Self::toolbar_tab_text(tabs[active], language);
             let owner = cx.weak_entity();
             let category = tr(self.language, "分类", "Category");
+            let full_label: SharedString = format!("{category}: {label}").into();
+            let title = if visual::toolbar_text_width(full_label.clone(), font_size, window, cx)
+                + px(visual::GROUP_SELECT_CHROME)
+                <= available
+            {
+                full_label
+            } else {
+                label.into()
+            };
             Button::new("history-category-menu")
                 .outline()
                 .w_full()
+                .min_w_0()
+                .px(px(visual::SPACE_2))
                 .h(px(visual::CONTROL_HEIGHT))
                 .dropdown_caret(true)
                 .accessibility_label(format!("{category}: {accessible}"))
@@ -124,7 +134,7 @@ impl ClipboardView {
                         .min_w_0()
                         .truncate()
                         .text_size(visual::FILTER_LABEL_SIZE)
-                        .child(format!("{category}: {label}")),
+                        .child(title),
                 )
                 .dropdown_menu(move |menu, _, _| {
                     let menu = menu.min_w(available).max_w(available);

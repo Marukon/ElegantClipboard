@@ -30,6 +30,7 @@ impl ClipboardView {
         self.drag_motion = DragMotionState::default();
         self.cancel_sequence(cx);
         self.close_hover_preview("todos", cx);
+        self.source_picker.close();
         self.close_history_confirmation(window, cx);
         self.group_move_id = None;
         if self.located.take().is_some() && !self.search.read(cx).value().is_empty() {
@@ -41,11 +42,11 @@ impl ClipboardView {
         if self.batch_mode {
             self.exit_batch_mode(cx);
         }
+        self.scroll_to_top();
         self.todos_open = true;
         self.selected_todo = None;
         self.sync_search_prompt(window, cx);
         self.sync_todo_layout(window, cx);
-        self.scroll_to_top();
         self.load_todos(cx);
         cx.notify();
     }
@@ -81,6 +82,7 @@ impl ClipboardView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.list_smooth_scroll.reset();
         self.sync_todo_layout(window, cx);
         let layout = self.todo_layout.borrow();
         let current = layout.selected_index(self.selected_todo);
@@ -289,7 +291,8 @@ impl ClipboardView {
 
     pub(super) fn render_todos(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let language = self.language;
-        let layout = self.todo_layout.borrow();
+        let mut layout = self.todo_layout.borrow_mut();
+        layout.expanded_body_bounds = None;
         let empty = layout.ids.is_empty();
         let has_query = !self.search.read(cx).value().trim().is_empty();
         let measure_index = layout
@@ -297,7 +300,7 @@ impl ClipboardView {
             .partition_point(|offset| *offset <= -self.todo_scroll.offset().y)
             .saturating_sub(1);
         let sizes = layout.sizes.clone();
-        let viewport = self.drag_viewport.clone();
+        drop(layout);
         div()
             .id("todo-list")
             .key_context("TodoList")
@@ -319,14 +322,7 @@ impl ClipboardView {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(
-                canvas(
-                    move |bounds, _, _| viewport.set(Some(bounds)),
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            )
+            .child(self.list_viewport(cx))
             .on_drag_move(cx.listener(|this, event: &DragMoveEvent<TodoDrag>, _, cx| {
                 if this.external_drag.is_none() {
                     let drag = external_drag::CardDrag::Todo(Rc::new(event.drag(cx).clone()));
@@ -339,24 +335,20 @@ impl ClipboardView {
                 }
             }))
             .child(if empty {
-                super::todo_card::todo_empty(
-                    if self.todos.is_empty() {
+                if has_query {
+                    list_surface::search_empty(tr(language, "没有匹配的待办", "No matching TODOs"))
+                } else {
+                    let message = if self.todos.is_empty() {
                         tr(language, "还没有待办", "No TODOs yet.")
-                    } else if has_query {
-                        tr(
-                            language,
-                            "没有匹配的待办，试试其他关键词。",
-                            "No matching TODOs. Try another keyword.",
-                        )
                     } else {
                         tr(
                             language,
                             "已完成的待办已隐藏。",
                             "Completed TODOs are hidden.",
                         )
-                    },
-                    cx,
-                )
+                    };
+                    list_surface::list_empty(IconName::CircleCheck, message)
+                }
                 .into_any_element()
             } else {
                 div()
@@ -383,16 +375,7 @@ impl ClipboardView {
                         .with_item_to_measure_index(measure_index)
                         .size_full(),
                     )
-                    .child(
-                        div()
-                            .id("todo-scrollbar-rail")
-                            .absolute()
-                            .right_0()
-                            .top_0()
-                            .bottom_0()
-                            .w(px(visual::SCROLLBAR_RAIL_WIDTH))
-                            .vertical_scrollbar(&self.todo_scroll),
-                    )
+                    .child(self.list_scrollbar(cx))
                     .into_any_element()
             })
             .child(self.render_floating_action(FloatingAction::AddTodo, cx))

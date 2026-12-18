@@ -6,18 +6,10 @@ impl ClipboardView {
         empty: (gpui_kit::assets::IconName, &'static str),
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let viewport = self.drag_viewport.clone();
         div()
             .id("history-content")
             .relative()
-            .child(
-                canvas(
-                    move |bounds, _, _| viewport.set(Some(bounds)),
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            )
+            .child(self.list_viewport(cx))
             .key_context("HistoryList")
             .track_focus(&self.list_focus)
             .flex_1()
@@ -25,7 +17,7 @@ impl ClipboardView {
             .overflow_hidden()
             .on_drag_move(
                 cx.listener(|this, event: &DragMoveEvent<HistoryDrag>, _, cx| {
-                    if this.external_drag.is_some() {
+                    if this.external_drag.is_some() || event.drag(cx).batch_count > 0 {
                         return;
                     }
                     let y = event.event.position.y;
@@ -144,37 +136,8 @@ impl ClipboardView {
             .when(self.history.items.is_empty(), |container| {
                 let (empty_icon, empty_message) = empty;
                 container.child(
-                    div()
+                    list_surface::list_empty(empty_icon, empty_message)
                         .size_full()
-                        .px(px(visual::SPACE_6))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(visual::SPACE_3))
-                        .child(
-                            div()
-                                .size(px(48.))
-                                .rounded(cx.theme().radius_lg)
-                                .bg(cx.theme().muted)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    Icon::new(empty_icon)
-                                        .size(px(visual::SPACE_6))
-                                        .text_color(cx.theme().muted_foreground),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .max_w(px(320.))
-                                .text_size(px(visual::TEXT_BODY))
-                                .text_center()
-                                .line_height(relative(1.5))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(empty_message),
-                        )
                         .when(self.history_reply_missed, |empty| {
                             empty.child(
                                 Button::new("history-retry")
@@ -190,35 +153,10 @@ impl ClipboardView {
                 )
             })
             .when(!self.history.items.is_empty(), |container| {
-                let owner = cx.entity().downgrade();
                 container.child(
                     div()
                         .relative()
                         .size_full()
-                        .child(
-                            canvas(
-                                |bounds, window, _| {
-                                    window.insert_hitbox(bounds, HitboxBehavior::Normal).id
-                                },
-                                move |_, hitbox, window, _| {
-                                    window.on_mouse_event(
-                                        move |event: &ScrollEvent, phase, window, cx| {
-                                            if phase != DispatchPhase::Capture
-                                                || event.modifiers.control
-                                                || !hitbox.should_handle_scroll(window)
-                                            {
-                                                return;
-                                            }
-                                            let _ = owner.update(cx, |this, cx| {
-                                                this.handle_history_scroll_wheel(event, window, cx);
-                                            });
-                                        },
-                                    );
-                                },
-                            )
-                            .absolute()
-                            .inset_0(),
-                        )
                         .child(
                             v_virtual_list(
                                 cx.entity().clone(),
@@ -234,24 +172,7 @@ impl ClipboardView {
                             .track_scroll(&self.scroll)
                             .size_full(),
                         )
-                        .child(
-                            div()
-                                .id("history-scrollbar-rail")
-                                .absolute()
-                                .right_0()
-                                .top_0()
-                                .bottom_0()
-                                .w(px(visual::SCROLLBAR_RAIL_WIDTH))
-                                .when(self.scroll.max_offset().y > px(0.), |rail| {
-                                    rail.block_mouse_except_scroll()
-                                })
-                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                    if *hovered && this.scroll.max_offset().y > px(0.) {
-                                        this.close_hover_preview("scrollbar_hovered", cx);
-                                    }
-                                }))
-                                .vertical_scrollbar(&self.scroll),
-                        )
+                        .child(self.list_scrollbar(cx))
                         .on_scroll(cx.listener(|this, _, _, cx| {
                             this.scroll_to_top_task = None;
                             this.close_hover_preview("history_scrolled", cx);

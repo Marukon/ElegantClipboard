@@ -2,7 +2,7 @@ use super::*;
 
 impl ClipboardView {
     pub(super) fn editor_pending(&self) -> bool {
-        self.editor_save_pending || self.note_save_pending
+        self.editor_save_pending.is_some() || self.note_save_pending.is_some()
     }
 
     pub(super) fn editor_draft_dirty(&self, cx: &App) -> bool {
@@ -46,7 +46,7 @@ impl ClipboardView {
                 }
                 native_window::raise_front(window);
                 native_window::activate_for_input(window);
-                ClipboardView::show_desktop_notice(message, cx);
+                Notice::Error.show_desktop_notice(message, cx);
             });
         });
     }
@@ -87,7 +87,7 @@ impl ClipboardView {
             return true;
         }
         if let Some(message) = self.editor_draft_blocker(cx) {
-            Self::show_desktop_notice(message, cx);
+            Notice::Error.show_desktop_notice(message, cx);
             return false;
         }
         self.close_editor(window, cx)
@@ -201,21 +201,38 @@ impl ClipboardView {
         &mut self,
         id: i64,
         generation: u64,
-        result: Result<bool, String>,
+        result: Result<Option<String>, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.editor.id != Some(id)
-            || self.editor.generation != generation
-            || !self.editor_save_pending
-        {
+        if self.editor.id != Some(id) || self.editor.generation != generation {
             return false;
         }
-        self.editor_save_pending = false;
+        let Some(saved) = self.editor_save_pending.take() else {
+            return false;
+        };
         match result {
-            Ok(_) => {
-                self.close_editor(window, cx);
+            Ok(hash) => {
                 self.is_error = false;
+                // The live draft may have advanced while the worker was writing.
+                if self.editor_window.is_some()
+                    && let Some(document) = &self.editor_input
+                    && let editor_document::EditorDocument::Plain { input, .. } = document.read(cx)
+                    && input.read(cx).text() != &saved
+                {
+                    if let Some(hash) = hash {
+                        self.editor_source_hash = Some(hash);
+                        self.editor.result = Some(Ok(PreviewContent::Text(saved.to_string())));
+                    }
+                    document.update(cx, |document, _| {
+                        if let editor_document::EditorDocument::Plain { original, .. } = document {
+                            *original = saved;
+                        }
+                    });
+                    cx.notify();
+                } else {
+                    self.close_editor(window, cx);
+                }
             }
             Err(error) => {
                 self.editor_error = Some(error.clone());
@@ -238,19 +255,25 @@ impl ClipboardView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.note_save_pending || result.as_ref().is_ok_and(|id| self.editor.id != Some(*id)) {
+        if result.as_ref().is_ok_and(|id| self.editor.id != Some(*id)) {
             return false;
         }
-        self.note_save_pending = false;
+        let Some(saved) = self.note_save_pending.take() else {
+            return false;
+        };
         match result {
             Ok(_) => {
-                self.close_editor(window, cx);
                 self.is_error = false;
+                if self.note_input.read(cx).text() == &saved {
+                    self.close_editor(window, cx);
+                } else {
+                    self.note_original = Some(saved);
+                    window.refresh();
+                    cx.notify();
+                }
             }
             Err(error) => {
                 self.editor_error = Some(error.clone());
-                self.note_input
-                    .update(cx, |input, cx| input.set_disabled(false, cx));
                 self.set_feedback_message(format!(
                     "{}: {error}",
                     tr(self.language, "保存备注失败", "Failed to save note")
@@ -307,11 +330,10 @@ impl ClipboardView {
             return;
         }
         self.editor_error = None;
-        let note = self.note_input.read(cx).text().to_string();
+        let saved = self.note_input.read(cx).text().clone();
+        let note = saved.to_string();
         if self.send(Command::SetNote { id, note }, cx) {
-            self.note_save_pending = true;
-            self.note_input
-                .update(cx, |input, cx| input.set_disabled(true, cx));
+            self.note_save_pending = Some(saved);
         } else {
             self.editor_error = Some(self.message.clone());
         }
@@ -319,7 +341,7 @@ impl ClipboardView {
         cx.notify();
     }
 
-    pub(super) fn save_content_editor(&mut self, new_text: String, cx: &mut Context<Self>) {
+    pub(super) fn save_content_editor(&mut self, cx: &mut Context<Self>) {
         if self.editor_pending() || self.editor_discard_open {
             return;
         }
@@ -335,17 +357,23 @@ impl ClipboardView {
         ) {
             return;
         }
+        let Some(editor_document::EditorDocument::Plain { input, .. }) =
+            self.editor_input.as_ref().map(|document| document.read(cx))
+        else {
+            return;
+        };
+        let saved = input.read(cx).text().clone();
         self.editor_error = None;
         if self.send(
             Command::EditText {
                 id,
                 expected_hash,
-                new_text,
+                new_text: saved.to_string(),
                 generation: self.editor.generation,
             },
             cx,
         ) {
-            self.editor_save_pending = true;
+            self.editor_save_pending = Some(saved);
         } else {
             self.editor_error = Some(self.message.clone());
         }
@@ -399,7 +427,6 @@ impl ClipboardView {
             self.open_editor_window(window, cx, None);
         } else {
             self.note_original = Some(self.note_input.update(cx, |input, cx| {
-                input.set_disabled(false, cx);
                 input.set_value(note, window, cx);
                 input.text().clone()
             }));
@@ -439,11 +466,7 @@ impl ClipboardView {
                         .flex()
                         .flex_col()
                         .gap_3()
-                        .child(
-                            Input::new(&note)
-                                .text_size(px(visual::TEXT_BODY))
-                                .disabled(pending),
-                        )
+                        .child(Input::new(&note).text_size(px(visual::TEXT_BODY)))
                         .when_some(error, |body, error| {
                             body.child(Alert::error("editor-error", error).small())
                         }),

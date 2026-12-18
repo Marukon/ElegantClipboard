@@ -1,6 +1,7 @@
 use super::file_cards::{FileCardAvailability, FileCardKind};
 use super::presentation::content_type_label;
 use super::*;
+use clipboard_core::preferences::CardActionBarPosition;
 
 #[derive(Default)]
 struct CardHover {
@@ -21,11 +22,7 @@ impl ClipboardView {
         let id = item.id;
         let is_image = item.content_type == "image";
         let is_files = item.content_type == "files";
-        let file_paths = if is_files {
-            clipboard_core::parse_file_paths_for_display(item.file_paths.as_deref())
-        } else {
-            Vec::new()
-        };
+        let measured = self.history_layout.row(id);
         let file_info = self.file_card_info.get(&id);
         let thumbnail_path = if is_image {
             item.image_path.as_ref().map(PathBuf::from)
@@ -55,7 +52,7 @@ impl ClipboardView {
         let summary = self.row_summary(
             item,
             kind,
-            file_paths.len(),
+            measured.file_count,
             file_warning,
             image_too_large,
             file_info.and_then(|info| info.total_size),
@@ -65,50 +62,30 @@ impl ClipboardView {
         let marked = self.selected_ids.contains(&id);
         let note = card_note::note_title(item);
         let search = self.row_search.as_ref();
-        let title = if let Some(note) = note {
-            drag_visual::CardText::searched(note.to_owned(), search, cx)
-        } else if is_image {
-            drag_visual::CardText::plain("")
-        } else {
-            let saved_preview = item.preview.as_deref().unwrap_or(kind);
-            let file_names = if file_paths.len() > 1 {
-                let paths = &file_paths;
-                let mut names = paths
-                    .iter()
-                    .take(3)
-                    .map(|path| {
-                        Path::new(path)
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.clone())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(if self.language == LanguagePreference::Chinese {
-                        "、"
-                    } else {
-                        ", "
-                    });
-                if paths.len() > 3 {
-                    names.push('…');
-                }
-                Some(names)
-            } else {
-                None
-            };
-            let preview_text = file_names.unwrap_or_else(|| saved_preview.to_owned());
-            drag_visual::CardText::searched(preview_text, search, cx)
-        };
         let card = drag_visual::HistoryCardSnapshot {
             is_image,
             is_files,
             is_pinned: item.pinned_in(self.history.favorite_only()),
             card_index: index,
-            source_app_name: item.source_app_name.clone(),
-            source_app_icon: item.source_app_icon.clone(),
+            source_app_name: item
+                .source_app_name
+                .as_deref()
+                .filter(|_| self.display.value.show_source_app)
+                .map(|stored| {
+                    source_app_visible_name(stored, false)
+                        .trim()
+                        .to_owned()
+                        .into()
+                }),
+            source_app_icon: item
+                .source_app_icon
+                .as_deref()
+                .filter(|_| self.display.value.show_source_app)
+                .map(|path| path.to_owned().into()),
             display: self.display.value,
             language: self.language,
-            summary,
-            title,
+            summary: summary.into(),
+            title: drag_visual::CardText::searched(measured.title.clone(), search, cx),
             is_note: note.is_some(),
             source_match: card_note::matching_source(item, search)
                 .map(|source| drag_visual::CardText::searched(source.to_owned(), search, cx)),
@@ -186,24 +163,86 @@ impl ClipboardView {
                 cx,
             )
         };
+        let inline_translation = self.translation.inline_for(item);
+        let (width, bar) = self.render_row_action_bar(item, action_opacity > 0., window, cx);
+        let actions = bar.map(|bar| {
+            bar.id(("history-row-actions", id as usize))
+                .block_mouse_except_scroll()
+                .on_hover(cx.listener(move |this, is_hovered: &bool, _, cx| {
+                    action_hover.update(cx, |hovered, _| hovered.actions = *is_hovered);
+                    if *is_hovered {
+                        this.close_hover_preview("row_actions_hovered", cx);
+                    }
+                    cx.notify();
+                }))
+                .opacity(action_opacity)
+        });
+        let mut corner_title = None;
+        let (action_width, actions, overlay) = match card.display.action_bar_position {
+            CardActionBarPosition::Bottom => {
+                (width, actions.map(IntoElement::into_any_element), None)
+            }
+            CardActionBarPosition::TopRight => {
+                let overlay = actions.map(|bar| {
+                    let bar_width = width + px(visual::SPACE_1 + visual::BORDER_WIDTH * 2.);
+                    corner_title = Some(measured.fit_corner_bar(
+                        bar_width,
+                        crate::design_system::active_fonts(cx).card.size,
+                        card.is_image,
+                    ));
+                    let inset =
+                        px(visual::card_padding(card.display.card_density) - visual::SPACE_1);
+                    let right = if card.is_pinned {
+                        drag_visual::pin_marker_clearance(card.display.pin_marker_style, cx)
+                            .max(inset)
+                    } else {
+                        inset
+                    };
+                    bar.absolute()
+                        .top(inset)
+                        .right(right)
+                        .w(bar_width)
+                        .h(px(visual::CONTROL_HEIGHT_COMPACT))
+                        .px(px(visual::SPACE_1 * 0.5))
+                        .rounded(crate::card_radius::card_radius(cx))
+                        .bg(cx.theme().popover)
+                        .text_color(cx.theme().popover_foreground)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .shadow(visual::control_shadow())
+                });
+                (px(0.), None, overlay)
+            }
+        };
         let surface = card
-            .surface(false, None, cx)
-            .bg(background)
-            .border_color(border);
+            .surface(
+                drag_visual::CardSurface::History {
+                    background,
+                    border,
+                    translated: inline_translation.is_some(),
+                    window,
+                    action_width,
+                    actions,
+                    corner_title,
+                    source_filter: (!self.batch_mode && self.display.value.show_source_app)
+                        .then(|| cx.weak_entity()),
+                },
+                cx,
+            )
+            .children(overlay);
         let measured_size = Rc::new(Cell::new(size(px(0.), px(0.))));
-        let drag_enabled = !self.reorder_pending && !self.history.loading && !self.batch_mode;
+        let drag_enabled = !self.reorder_pending
+            && !self.history.loading
+            && !self.batch_pending
+            && (!self.batch_mode || marked);
         let live_drag_source = self.card_drag_active(cx) && self.drag_source_id() == Some(id);
         let card_spacing = visual::card_spacing(self.display.value.card_density);
-        let card_padding = visual::card_padding(self.display.value.card_density);
         let last = index + 1 == self.history.items.len();
         let row_height = self.row_sizes[index].height;
-        let inline_translation = self.translation.inline_for(item);
-        let translation_open = inline_translation.is_some();
-        let trailing = px(visual::last_row_extra(self.display.value.card_density));
-        let source_height = if let Some(state) = inline_translation {
-            row_height - state.height() - if last { trailing } else { px(0.) }
-        } else {
-            row_height
+        let bottom = px(if last { PAGE_PADDING } else { card_spacing });
+        let (source_height, source_bottom) = match inline_translation {
+            Some(_) => (row_height - measured.inline_height - bottom, px(0.)),
+            None => (row_height, bottom),
         };
         let entity = cx.entity();
         let card_flash = self
@@ -240,11 +279,7 @@ impl ClipboardView {
             .h(source_height)
             .px(px(PAGE_PADDING))
             .pt(px(card_spacing))
-            .pb(px(if last && !translation_open {
-                PAGE_PADDING
-            } else {
-                card_spacing
-            }))
+            .pb(source_bottom)
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 this.close_history_menu(cx);
@@ -258,6 +293,14 @@ impl ClipboardView {
                 let payload_owner = entity.clone();
                 let drag = HistoryDrag {
                     id,
+                    batch_count: if self.batch_mode {
+                        self.selected_ids.len()
+                    } else {
+                        0
+                    },
+                    files_only: Cell::new(false),
+                    #[cfg(target_os = "linux")]
+                    wayland_files: Default::default(),
                     pinned: card.is_pinned,
                     favorite_only: self.history.favorite_only(),
                     group_id: self.history.group_id(),
@@ -269,14 +312,15 @@ impl ClipboardView {
                 };
                 let row = row
                     .cursor_grab()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.prepare_card_drag(id, cx);
-                        }),
-                    )
                     .on_drag(drag, move |drag, offset, window, cx| {
+                        // A nonactivating panel does not own Windows' keyboard queue.
+                        #[cfg(windows)]
+                        let files_only = input::control_pressed();
+                        #[cfg(not(windows))]
+                        let files_only = window.modifiers().control;
+                        drag.files_only.set(files_only);
                         let mut preview = drag.clone();
+                        preview.set_export_hint(files_only);
                         entity.update(cx, |this, cx| {
                             this.close_hover_preview("card_drag_started", cx);
                             this.history.selected = Some(drag.id);
@@ -284,7 +328,7 @@ impl ClipboardView {
                             this.drag_motion.hovered = None;
                             this.start_card_drag_scroll(cx);
                             preview.native_preview = this.begin_card_drag(
-                                external_drag::CardDrag::History(Rc::new(drag.clone())),
+                                external_drag::CardDrag::History(Rc::new(preview.clone())),
                                 offset,
                                 window,
                                 cx,
@@ -299,7 +343,7 @@ impl ClipboardView {
                     if native_window::window_id(window).is_some() {
                         return None;
                     }
-                    payload_owner.read(cx).wayland_drag_payload(drag)
+                    payload_owner.update(cx, |owner, cx| owner.wayland_drag_payload(drag, cx))
                 });
                 row
             })
@@ -319,43 +363,19 @@ impl ClipboardView {
                         .absolute()
                         .left(px(3.))
                         .top(px(card_spacing))
-                        .bottom(px(if last && !translation_open {
-                            PAGE_PADDING
-                        } else {
-                            card_spacing
-                        }))
+                        .bottom(source_bottom)
                         .w(px(4.))
                         .rounded_full()
                         .bg(locate_color),
                 )
             })
-            .child(
-                surface
-                    .when(!self.batch_mode, |card| {
-                        card.child(
-                            self.render_row_action_bar(id, item, card_padding, cx)
-                                .id(("history-row-actions", id as usize))
-                                .block_mouse_except_scroll()
-                                .on_hover(cx.listener(move |this, is_hovered: &bool, _, cx| {
-                                    action_hover
-                                        .update(cx, |hovered, _| hovered.actions = *is_hovered);
-                                    if *is_hovered {
-                                        this.close_hover_preview("row_actions_hovered", cx);
-                                    }
-                                    cx.notify();
-                                }))
-                                .opacity(action_opacity)
-                                .when(action_opacity == 0., |bar| bar.invisible()),
-                        )
-                    })
-                    .when_some(card_flash, |card, flash| {
-                        card.child(copy_flash::overlay(
-                            flash.token,
-                            flash.kind,
-                            cx.theme().primary,
-                        ))
-                    }),
-            );
+            .child(surface.when_some(card_flash, |card, flash| {
+                card.child(copy_flash::overlay(
+                    flash.token,
+                    flash.kind,
+                    cx.theme().primary,
+                ))
+            }));
         let source = self.history_row_menu(row, item, cx);
         let row = div()
             .flex()
@@ -365,7 +385,8 @@ impl ClipboardView {
             .when(live_drag_source, |row| row.opacity(0.))
             .child(source)
             .when_some(inline_translation, |row, state| {
-                row.child(self.inline_translation_panel(id, last, state, cx))
+                row.pb(bottom)
+                    .child(self.inline_translation_panel(id, state, border, cx))
             });
         let positioned = if let Some(offset) = self
             .reorder_offsets
@@ -416,11 +437,12 @@ impl ClipboardView {
         div()
             .w_full()
             .h(height)
+            .px(px(PAGE_PADDING))
+            .pt(px(spacing))
+            .pb(px(if last { PAGE_PADDING } else { spacing }))
             .child(
                 div()
-                    .mx(px(visual::SPACE_4))
-                    .mt(px(spacing))
-                    .mb(px(if last { PAGE_PADDING } else { spacing }))
+                    .size_full()
                     .p(px(padding))
                     .rounded(crate::card_radius::card_radius(cx))
                     .border_1()

@@ -4,7 +4,7 @@ use crate::sequence::current_sequence;
 use anyhow::{Context, Result};
 use clipboard_core::preferences::{
     AppFilterPreference, CaptureFormatPreference, FontPreference, HotkeyPreference,
-    MonitorTypesPreference, PasteShortcutConfig, Preferences,
+    MonitorTypesPreference, NotificationPreference, PasteShortcutConfig, Preferences,
 };
 
 fn save_hotkey(preferences: &Preferences, hotkey: HotkeyPreference) -> Result<HotkeyPreference> {
@@ -108,6 +108,18 @@ impl Worker {
         self.send_event(Event::HotkeySaved(result))
     }
 
+    pub(super) fn handle_set_restore_clipboard(&mut self, enabled: bool) -> Result<()> {
+        let result = self
+            .preferences
+            .set_restore_clipboard(enabled)
+            .map(|()| enabled)
+            .map_err(|error| error.to_string());
+        if matches!(result, Ok(false)) {
+            self.clipboard_stash = None;
+        }
+        self.send_event(Event::RestoreClipboardSaved(result))
+    }
+
     pub(super) fn handle_set_paste_shortcuts(
         &mut self,
         shortcuts: Box<PasteShortcutConfig>,
@@ -128,6 +140,21 @@ impl Worker {
         let result =
             save_batch_hotkey(&self.preferences, &shortcut).map_err(|error| error.to_string());
         self.send_event(Event::BatchHotkeySaved(result))
+    }
+
+    pub(super) fn handle_set_notifications(
+        &mut self,
+        preference: NotificationPreference,
+    ) -> Result<()> {
+        let result = self
+            .preferences
+            .set_notifications(preference)
+            .map(|_| {
+                self.notifications = preference;
+                preference
+            })
+            .map_err(|error| error.to_string());
+        self.send_event(Event::NotificationsSaved(result))
     }
 
     pub(super) fn handle_set_monitor_types(

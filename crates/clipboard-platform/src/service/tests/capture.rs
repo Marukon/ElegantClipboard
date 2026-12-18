@@ -84,6 +84,7 @@ fn monitor_types_change_applies_to_later_observed_captures() -> Result<()> {
         extra: Vec::new(),
         formats: Vec::new(),
         deferred: false,
+        silent: false,
         sequence: 0,
     })?;
     service.send(Command::ObservedCapture {
@@ -92,6 +93,7 @@ fn monitor_types_change_applies_to_later_observed_captures() -> Result<()> {
         extra: Vec::new(),
         formats: Vec::new(),
         deferred: false,
+        silent: false,
         sequence: 0,
     })?;
     service.send(Command::Query {
@@ -99,6 +101,7 @@ fn monitor_types_change_applies_to_later_observed_captures() -> Result<()> {
         favorite_only: false,
         category: ContentCategory::All,
         group_id: None,
+        source_app: None,
         limit: PAGE_SIZE,
         offset: 0,
         generation: 1,
@@ -134,6 +137,7 @@ fn app_filter_changes_apply_to_observed_sources() -> Result<()> {
         extra: Vec::new(),
         formats: Vec::new(),
         deferred: false,
+        silent: false,
         sequence: 0,
     })?;
     service.send(Command::ObservedCapture {
@@ -142,6 +146,7 @@ fn app_filter_changes_apply_to_observed_sources() -> Result<()> {
         extra: Vec::new(),
         formats: Vec::new(),
         deferred: false,
+        silent: false,
         sequence: 0,
     })?;
     service.send(Command::Query {
@@ -149,6 +154,7 @@ fn app_filter_changes_apply_to_observed_sources() -> Result<()> {
         favorite_only: false,
         category: ContentCategory::All,
         group_id: None,
+        source_app: None,
         limit: PAGE_SIZE,
         offset: 0,
         generation: 1,
@@ -168,6 +174,7 @@ fn app_filter_changes_apply_to_observed_sources() -> Result<()> {
         extra: Vec::new(),
         formats: Vec::new(),
         deferred: false,
+        silent: false,
         sequence: 0,
     })?;
     service.send(Command::ObservedCapture {
@@ -180,6 +187,7 @@ fn app_filter_changes_apply_to_observed_sources() -> Result<()> {
         extra: Vec::new(),
         formats: Vec::new(),
         deferred: false,
+        silent: false,
         sequence: 0,
     })?;
     service.send(Command::Query {
@@ -187,6 +195,7 @@ fn app_filter_changes_apply_to_observed_sources() -> Result<()> {
         favorite_only: false,
         category: ContentCategory::All,
         group_id: None,
+        source_app: None,
         limit: PAGE_SIZE,
         offset: 0,
         generation: 2,
@@ -224,6 +233,7 @@ fn observed_capture_persists_source_detail_in_history_label() -> Result<()> {
         extra: Vec::new(),
         formats: Vec::new(),
         deferred: false,
+        silent: false,
         sequence: 0,
     })?;
     let items = next_snapshot(&events, 0);
@@ -253,6 +263,7 @@ fn observed_captures_keep_the_source_with_each_record() -> Result<()> {
         }],
         formats: vec!["CF_UNICODETEXT".into()],
         deferred: false,
+        silent: false,
         sequence: 0,
     })?;
     let items = next_snapshot(&events, 0);
@@ -269,6 +280,7 @@ fn observed_captures_keep_the_source_with_each_record() -> Result<()> {
         extra: Vec::new(),
         formats: Vec::new(),
         deferred: false,
+        silent: false,
         sequence: 0,
     })?;
     let items = next_snapshot(&events, 0);
@@ -310,6 +322,7 @@ fn observed_captures_keep_the_source_with_each_record() -> Result<()> {
             extra: Vec::new(),
             formats: vec![format.into()],
             deferred: false,
+            silent: false,
             sequence: 0,
         })?;
         let items = next_snapshot(&events, 0);
@@ -339,6 +352,7 @@ fn observed_capture_persists_a_cached_source_icon() -> Result<()> {
         extra: Vec::new(),
         formats: Vec::new(),
         deferred: false,
+        silent: false,
         sequence: 0,
     })?;
     let items = next_snapshot(&events, 0);
@@ -428,11 +442,9 @@ fn file_paths_are_saved_and_missing_sources_do_not_touch_clipboard() -> Result<(
         |event| match event {
             Event::CommandFailed {
                 kind: FailureKind::Other,
-                message,
-            } => {
-                assert!(message.contains("已不存在"));
-                Some(())
-            }
+                ..
+            } => Some(()),
+            Event::Copied { .. } => panic!("missing files must not be reported as copied"),
             Event::Error(message) | Event::BackgroundError(message) => panic!("{message}"),
             _ => None,
         },

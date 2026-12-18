@@ -110,10 +110,6 @@ impl ClipboardView {
                                 cx.notify();
                             }
                         }
-                        TrayCommand::Settings => {
-                            this.open_settings_window(SettingsPage::General, cx)
-                        }
-                        TrayCommand::Restart => this.restart_application(window, cx),
                         TrayCommand::TogglePause => {
                             if this.monitoring
                                 && !this.pause_pending
@@ -123,6 +119,13 @@ impl ClipboardView {
                                 cx.notify();
                             }
                         }
+                        TrayCommand::ToggleShortcuts => {
+                            this.set_global_shortcuts_enabled(!this.global_shortcuts.value, cx);
+                        }
+                        TrayCommand::Settings => {
+                            this.open_settings_window(SettingsPage::General, cx)
+                        }
+                        TrayCommand::Restart => this.restart_application(window, cx),
                         TrayCommand::Quit => this.request_app_exit(window, cx),
                     },
                 ) {
@@ -151,9 +154,18 @@ impl ClipboardView {
         })
     }
 
-    pub(super) fn refresh_tray_menu(&self) -> anyhow::Result<()> {
+    pub(super) fn refresh_tray_menu(&mut self) -> anyhow::Result<()> {
+        let state = tray::MenuState {
+            language: self.language,
+            paused: self.paused,
+            monitoring: self.monitoring,
+            global_shortcuts: self.global_shortcuts.value,
+        };
         if let Some(tray) = &self._tray {
-            tray::update_menu(tray, self.language, self.paused, self.monitoring)?;
+            tray::update_menu(tray, state)?;
+        } else {
+            self._tray = Some(tray::create(self.tray_sender.clone(), state)?);
+            self.tray_enabled.set(true);
         }
         Ok(())
     }
@@ -267,13 +279,13 @@ impl ClipboardView {
         }
         // 只是点回原应用时目标失效即可，不必每次都弹通知。
         if lost_paste {
-            self.set_feedback_message(
+            Notice::Paste.show_desktop_notice(
                 tr(
                     self.language,
                     "已离开历史窗口；如需自动粘贴，请从目标应用重新唤出",
                     "The history window lost focus. Open it again from the target app to paste automatically.",
-                )
-                .into(),
+                ),
+                cx,
             );
             self.is_error = false;
         }
@@ -326,7 +338,10 @@ impl ClipboardView {
             interceptor.end_session();
         }
         self.scroll_top_position.finish();
+        self.scroll_to_top_task = None;
+        self.list_smooth_scroll.reset();
         self.close_history_menu(cx);
+        self.source_picker.close();
         self.window_show_task = None;
         self.suspend_onboarding(cx);
         if self.onboarding_visible() {
@@ -369,6 +384,12 @@ impl ClipboardView {
     }
 
     pub(super) fn dismiss_or_hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.source_picker.close() {
+            window.focus(&self.list_focus, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.close_history_menu(cx) {
             cx.stop_propagation();
             return;

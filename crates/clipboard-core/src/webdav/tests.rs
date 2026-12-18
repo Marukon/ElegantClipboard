@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     ContentCategory, History,
     database::{ClipboardRepository, Database, NewClipboardItem, SettingsRepository},
+    preferences::{NotificationCorner, NotificationPreference, NotificationStyle, Preferences},
 };
 use anyhow::Result;
 use rusqlite::params;
@@ -187,6 +188,28 @@ fn imports_by_group_name_and_scoped_hash_without_mutating_existing_items() -> Re
 }
 
 #[test]
+fn item_groups_follow_the_same_name_rules_as_empty_and_local_groups() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let history = History::open(directory.path().join("clipboard.db"))?;
+    let work = history.create_group("Work")?;
+    let incoming = |name: &str| -> Result<SyncArchive> {
+        let mut archive = SyncArchive::read(zip_fixture(&[("items.json", LEGACY_ITEMS)])?)?;
+        archive.item_groups.insert(42, name.into());
+        Ok(archive)
+    };
+    assert_eq!(history.merge_webdav(incoming(" Work ")?)?.items, 1);
+    for invalid in ["   ", &"a".repeat(41)] {
+        let mut archive = incoming(invalid)?;
+        archive.empty_groups.push("Must roll back".into());
+        assert!(history.merge_webdav(archive).is_err());
+    }
+    let groups = history.groups()?;
+    assert_eq!(groups.len(), 1);
+    assert_eq!((groups[0].id, groups[0].item_count), (work.id, 1));
+    Ok(())
+}
+
+#[test]
 fn passes_only_portable_settings_and_reports_actual_changes() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let db = Database::new(directory.path().join("clipboard.db"))?;
@@ -195,6 +218,19 @@ fn passes_only_portable_settings_and_reports_actual_changes() -> Result<()> {
     let local_only = [
         "webdav_url",
         "webdav_password",
+        "webdav_proxy_url",
+        "webdav_encryption_passphrase",
+        "_credential_store_v1",
+        "_credential_webdav_v1",
+        "_credential_translation_v1",
+        "translate_google_api_key",
+        "translate_baidu_secret_key",
+        "translate_openai_api_key",
+        "translate_openai_responses_api_key",
+        "translate_anthropic_api_key",
+        "translate_gemini_api_key",
+        "translate_proxy_url",
+        "translate_deeplx_endpoint",
         "device_id",
         "gpui_run_as_admin",
         "gpui_diagnostics_enabled",
@@ -208,7 +244,15 @@ fn passes_only_portable_settings_and_reports_actual_changes() -> Result<()> {
         settings.set(key, "local")?;
     }
     settings.set("gpui_theme_mode", "light")?;
-    let snapshot = SyncArchive::snapshot(db.path(), &SyncSelection::default())?;
+    let default_snapshot = SyncArchive::snapshot(db.path(), &SyncSelection::default())?;
+    assert!(default_snapshot.settings.is_empty());
+    let snapshot = SyncArchive::snapshot(
+        db.path(),
+        &SyncSelection {
+            settings: true,
+            ..Default::default()
+        },
+    )?;
     assert_eq!(
         snapshot.settings,
         BTreeMap::from([("gpui_theme_mode".into(), "light".into())])
@@ -247,12 +291,52 @@ fn passes_only_portable_settings_and_reports_actual_changes() -> Result<()> {
 }
 
 #[test]
+fn webdav_syncs_notifications_without_overwriting_them_with_invalid_settings() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let db = Database::new(directory.path().join("clipboard.db"))?;
+    let history = History::new(&db);
+    let preferences = Preferences::new(&db);
+    let saved = NotificationPreference {
+        enabled: false,
+        style: NotificationStyle::Detailed,
+        corner_radius: NotificationCorner::Off,
+        duration_secs: 2,
+        mouse_passthrough: false,
+        ..Default::default()
+    };
+    preferences.set_notifications(saved)?;
+    let archive = SyncArchive::snapshot(
+        db.path(),
+        &SyncSelection {
+            settings: true,
+            ..Default::default()
+        },
+    )?;
+    preferences.reset_application_settings()?;
+    assert!(
+        history
+            .merge_webdav(round_trip(&archive)?)?
+            .settings_changed
+    );
+    assert_eq!(preferences.notifications()?, saved);
+
+    let mut invalid = SyncArchive::default();
+    invalid
+        .settings
+        .insert("gpui_notifications".into(), r#"{"duration_secs":4}"#.into());
+    assert!(!history.merge_webdav(invalid)?.settings_changed);
+    assert_eq!(preferences.notifications()?, saved);
+    Ok(())
+}
+
+#[test]
 fn applies_kind_and_settings_selection_both_ways() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let db = Database::new(directory.path().join("clipboard.db"))?;
     let history = History::new(&db);
     let repo = ClipboardRepository::new(&db);
     let media_group = history.create_group("Media")?.id;
+    history.create_group("Empty")?;
     repo.insert(NewClipboardItem {
         content_type: ContentType::Image,
         content_hash: "image".into(),
@@ -282,7 +366,10 @@ fn applies_kind_and_settings_selection_both_ways() -> Result<()> {
     let outgoing = SyncArchive::snapshot(db.path(), &selection)?;
     let mut download = round_trip(&SyncArchive::snapshot(
         db.path(),
-        &SyncSelection::default(),
+        &SyncSelection {
+            settings: true,
+            ..Default::default()
+        },
     )?)?;
     download.apply_selection(&selection);
     for archive in [outgoing, download] {
@@ -291,8 +378,25 @@ fn applies_kind_and_settings_selection_both_ways() -> Result<()> {
             [text]
         );
         assert!(archive.item_groups.is_empty());
+        assert_eq!(archive.empty_groups, ["Empty"]);
         assert!(archive.settings.is_empty());
     }
+
+    let settings_only = SyncSelection {
+        text: false,
+        images: false,
+        files: false,
+        settings: true,
+        ..SyncSelection::default()
+    };
+    let outgoing = SyncArchive::snapshot(db.path(), &settings_only)?;
+    assert!(outgoing.empty_groups.is_empty());
+    let mut incoming = round_trip(&SyncArchive::snapshot(
+        db.path(),
+        &SyncSelection::default(),
+    )?)?;
+    incoming.apply_selection(&settings_only);
+    assert!(incoming.empty_groups.is_empty());
     Ok(())
 }
 
@@ -353,6 +457,7 @@ fn bad_row_rolls_back_preceding_rows_and_groups() -> Result<()> {
     invalid.content_hash = "different hash".into();
     invalid.formats = vec!["invalid\nformat".into()];
     archive.items.push(invalid);
+    archive.empty_groups.push("Empty".into());
     archive.item_groups.insert(42, "Temporary group".into());
     archive.item_groups.insert(43, "Temporary group".into());
     assert!(history.merge_webdav(archive).is_err());

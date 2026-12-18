@@ -1,3 +1,4 @@
+use super::shortcut_registration::ShortcutChangeKind;
 use super::update_events::UpdateCheck;
 use super::*;
 
@@ -46,6 +47,9 @@ impl ClipboardView {
                 true
             }
             Event::Groups(groups) => self.apply_groups(groups, cx),
+            Event::HistorySources { generation, result } => {
+                self.source_picker.apply(generation, result, window, cx)
+            }
             Event::GroupReordered { result, .. } => self.apply_group_reordered(result),
             Event::GroupCreated(result) => self.apply_group_created(result, window, cx),
             Event::GroupRenamed(result) => self.apply_group_renamed(result, window, cx),
@@ -90,10 +94,9 @@ impl ClipboardView {
                 generation,
                 result,
             } => self.apply_text_edited(id, generation, result, window, cx),
-            Event::SavedAs { id, result } => self.apply_saved_as(id, result),
-            Event::ExternalDragPrepared { id, token, result } => {
-                self.apply_external_drag_prepared(id, token, result, cx);
-                true
+            Event::SavedAs { id, result } => self.apply_saved_as(id, result, cx),
+            Event::ExternalDragPrepared { token, result } => {
+                self.apply_external_drag_prepared(token, result)
             }
             Event::Reordered {
                 from,
@@ -108,12 +111,23 @@ impl ClipboardView {
                     true
                 }
             },
+            Event::ClipboardCaptured => {
+                Notice::Copy.show_desktop_notice(
+                    tr(
+                        self.language,
+                        "已复制并保存到历史记录",
+                        "Copied and saved to history",
+                    ),
+                    cx,
+                );
+                false
+            }
             Event::Copied {
                 id,
                 purpose,
                 clipboard_sequence,
-                message,
-            } => self.apply_copied(id, purpose, clipboard_sequence, message, window, cx),
+                warning,
+            } => self.apply_copied(id, purpose, clipboard_sequence, warning, window, cx),
             Event::Merged {
                 purpose,
                 clipboard_sequence,
@@ -143,7 +157,12 @@ impl ClipboardView {
             Event::FontsSaved(result) => self.apply_fonts_saved(result, window, cx),
             Event::WindowEffectSaved(result) => self.apply_window_effect_saved(result, window, cx),
             Event::LanguageSaved(result) => self.apply_language_saved(result, window, cx),
-            Event::HotkeySaved(result) => self.apply_hotkey_saved(result),
+            Event::GlobalShortcutsEnabledSaved(result) => {
+                self.apply_global_shortcuts_saved(result, cx)
+            }
+            Event::HotkeySaved(result) => {
+                self.finish_shortcut_change(ShortcutChangeKind::Main, result.err())
+            }
             Event::WindowSizeSaved(result) => self.apply_window_size_saved(result),
             Event::PersistWindowSizeSaved(result) => {
                 self.apply_persist_window_size_saved(result, window, cx)
@@ -153,6 +172,17 @@ impl ClipboardView {
                     result,
                     |this| &mut this.auto_reset_state,
                     ("保存隐藏设置失败", "Failed to save hide setting"),
+                );
+                true
+            }
+            Event::DragAutoHideSaved(result) => {
+                self.acknowledge_save(
+                    result,
+                    |this| &mut this.drag_auto_hide,
+                    (
+                        "保存拖出时自动隐藏设置失败",
+                        "Failed to save drag auto-hide setting",
+                    ),
                 );
                 true
             }
@@ -211,8 +241,9 @@ impl ClipboardView {
                     |this| &mut this.paste_delivery_mode,
                     ("保存粘贴投递模式失败", "Failed to save paste delivery mode"),
                 );
-                if refresh {
-                    self.refresh_paste_hotkey_registration();
+                if refresh && let Some(warning) = self.refresh_paste_hotkey_registration() {
+                    self.set_feedback_message(warning);
+                    self.is_error = true;
                 }
                 true
             }
@@ -246,7 +277,9 @@ impl ClipboardView {
                 );
                 true
             }
-            Event::SequenceHotkeySaved(result) => self.apply_sequence_hotkey_saved(result),
+            Event::SequenceHotkeySaved(result) => {
+                self.finish_shortcut_change(ShortcutChangeKind::Sequence, result.err())
+            }
             Event::BatchHotkeySaved(result) => {
                 self.acknowledge_save(
                     result,
@@ -272,20 +305,25 @@ impl ClipboardView {
                     true
                 }
             },
-            Event::QuickPasteEnabledSaved(result) => self.apply_quick_paste_enabled_saved(result),
-            Event::PasteShortcutsSaved(result) => self.apply_paste_shortcuts_saved(result),
+            Event::QuickPasteEnabledSaved(result) => {
+                self.finish_shortcut_change(ShortcutChangeKind::Quick, result.err())
+            }
+            Event::PasteShortcutsSaved(result) => {
+                self.finish_shortcut_change(ShortcutChangeKind::Slots, result.err())
+            }
             Event::QuickPasteResolved { request_id, result } => {
                 self.apply_quick_paste_resolved(request_id, result, window, cx)
             }
             Event::DisplaySaved(result) => self.apply_display_saved(result, window, cx),
             Event::AudioSaved(result) => self.apply_audio_saved(result),
+            Event::NotificationsSaved(result) => self.apply_notifications_saved(result, cx),
             Event::TodoPreferenceSaved(result) => {
                 self.apply_todo_preference_saved(result, window, cx)
             }
             Event::DiagnosticsEnabledSaved(result) => self.apply_diagnostics_enabled_saved(result),
             Event::RunAsAdminSaved(result) => self.apply_run_as_admin_saved(result),
-            Event::UpdateChecked(result) => self.apply_update_checked(result),
-            Event::UpdateDownloaded(result) => self.apply_update_downloaded(result),
+            Event::UpdateChecked(result) => self.apply_update_checked(result, cx),
+            Event::UpdateDownloaded(result) => self.apply_update_downloaded(result, cx),
             Event::UpdateInstallStarted(result) => self.apply_update_install_started(result, cx),
             Event::MonitorTypesSaved(result) => self.apply_monitor_types_saved(result),
             Event::CaptureFormatsSaved(result) => self.apply_capture_formats_saved(result),
@@ -329,10 +367,28 @@ impl ClipboardView {
                 result,
             } => self.apply_webdav_finished(action, automatic, last_sync, result, cx),
             Event::Translation(event) => self.apply_translation_event(event, window, cx),
-            Event::DatabaseOptimized(size) => {
+            Event::DatabaseOptimized(size, legacy) => {
                 self.database_maintenance_pending = false;
                 self.data_size = Some(size);
+                self.is_error = legacy.is_err();
+                match legacy {
+                    Ok(Some(legacy)) => self.confirm_legacy_cleanup(legacy, cx),
+                    Ok(None) => {}
+                    Err(message) => self.set_feedback_message(message),
+                }
+                true
+            }
+            Event::LegacyInstallationCleaned => {
+                self.database_maintenance_pending = false;
                 self.is_error = false;
+                Notice::Deletion.show_desktop_notice(
+                    tr(
+                        self.language,
+                        "已清理安装目录中的旧版文件",
+                        "Legacy files removed",
+                    ),
+                    cx,
+                );
                 true
             }
             Event::ApplicationSettingsReset(result) => {
@@ -372,13 +428,21 @@ impl ClipboardView {
                 true
             }
             Event::Paused(paused) => {
+                if self.paused != paused {
+                    let message = if paused {
+                        tr(self.language, "已暂停采集", "Capture paused")
+                    } else {
+                        tr(self.language, "已恢复采集", "Capture resumed")
+                    };
+                    Notice::Capture.show_desktop_notice(message, cx);
+                }
                 self.paused = paused;
                 self.pause_pending = false;
                 self.is_error = false;
                 let _ = self.refresh_tray_menu();
                 true
             }
-            Event::BackupExported(result) => self.apply_backup_exported(result),
+            Event::BackupExported(result) => self.apply_backup_exported(result, cx),
             Event::CommandFailed { kind, message } => {
                 tracing::error!(?kind, "Backend command failed; details shown in UI");
                 self.apply_command_failed(kind, message, window, cx)
@@ -415,7 +479,7 @@ impl ClipboardView {
     ) -> bool {
         let orphaned_editor_failed = self.editor_window.is_none()
             && match kind {
-                FailureKind::EditText { .. } => self.editor_save_pending,
+                FailureKind::EditText { .. } => self.editor_save_pending.is_some(),
                 FailureKind::Todo => self.todo_edit_saving,
                 _ => false,
             };
@@ -471,7 +535,7 @@ impl ClipboardView {
                 }
             }
             FailureKind::EditText { .. } => {
-                self.editor_save_pending = false;
+                self.editor_save_pending = None;
                 self.editor_error = Some(message.clone());
                 window.refresh();
             }
@@ -499,11 +563,9 @@ impl ClipboardView {
             }
             FailureKind::Pause => self.pause_pending = false,
             FailureKind::Update => self.update_check = UpdateCheck::Failed,
-            FailureKind::Other if self.note_save_pending => {
-                self.note_save_pending = false;
+            FailureKind::Other if self.note_save_pending.is_some() => {
+                self.note_save_pending = None;
                 self.editor_error = Some(message.clone());
-                self.note_input
-                    .update(cx, |input, cx| input.set_disabled(false, cx));
                 window.refresh();
             }
             FailureKind::TodoDeskNote | FailureKind::Other | FailureKind::SaveAs(_) => {}
@@ -542,7 +604,6 @@ mod tests {
 
     #[test]
     fn partial_format_status_notifies_as_an_error_and_visible_favorites_stay_quiet() {
-        assert_eq!(status_feedback("部分原生格式未写回：CF_HTML"), Some(true));
         assert_eq!(
             status_feedback("部分原生格式未保存：Foo（太大）"),
             Some(true)

@@ -49,13 +49,13 @@ impl OnboardingShortcut {
         if let Some(entity) = owner.upgrade() {
             subscriptions.push(cx.observe_in(&entity, window, |this, owner, _, cx| {
                 let owner = owner.read(cx);
-                if !owner.hotkey_pending
+                if !owner.main_hotkey_pending()
                     && let Some(submitted) = this.submitted.take()
                 {
                     let saved = matches!(
-                        &owner.hotkey_choice,
+                        &owner.shortcuts.main,
                         HotkeyPreference::Shortcut(value) if value == &submitted
-                    ) && owner.hotkey.is_some()
+                    ) && (!owner.global_shortcuts.value || owner.hotkey.is_some())
                         && !owner.is_error;
                     this.error = (!saved).then(|| owner.message.clone());
                 }
@@ -103,9 +103,9 @@ impl OnboardingShortcut {
             }
         };
         let unchanged = matches!(
-            &state.hotkey_choice,
+            &state.shortcuts.main,
             HotkeyPreference::Shortcut(value) if value == &shortcut
-        ) && state.hotkey.is_some();
+        ) && (!state.global_shortcuts.value || state.hotkey.is_some());
         self.error = None;
         self.input.update(cx, |input, cx| {
             input.set_value(shortcut.clone(), window, cx);
@@ -116,7 +116,7 @@ impl OnboardingShortcut {
         }
         owner.update(cx, |owner, cx| {
             owner.select_hotkey(HotkeyPreference::Shortcut(shortcut.clone()), cx);
-            if owner.hotkey_pending {
+            if owner.main_hotkey_pending() {
                 self.submitted = Some(shortcut);
             } else if owner.is_error {
                 self.error = Some(owner.message.clone());
@@ -179,6 +179,7 @@ impl Render for OnboardingShortcut {
         let registered = owner.hotkey.is_some();
         let active_hotkey = owner.active_hotkey_choice();
         let disabled = *active_hotkey == HotkeyPreference::Disabled;
+        let listening = owner.global_shortcuts.value;
         let pending = owner.shortcut_change_pending();
         let used = owner.onboarding_hotkey_used;
         let chord = match active_hotkey {
@@ -203,6 +204,12 @@ impl Render for OnboardingShortcut {
         let locked = owner.onboarding_saving() || owner.replaces_win_v() || unavailable.is_some();
         let status = if pending {
             tr(language, "正在保存快捷键", "Saving shortcut")
+        } else if !listening {
+            tr(
+                language,
+                "快捷键监听已关闭，可在托盘开启",
+                "Global shortcuts are off. Enable them in the tray.",
+            )
         } else if disabled {
             tr(language, "快捷键已关闭", "Shortcut is disabled")
         } else if registered {
@@ -269,7 +276,7 @@ impl Render for OnboardingShortcut {
                             }),
                     ),
             )
-            .when(disabled && unavailable.is_none(), |panel| {
+            .when(listening && disabled && unavailable.is_none(), |panel| {
                 panel.child(
                     Alert::warning(
                         "onboarding-hotkey-disabled",
@@ -281,7 +288,7 @@ impl Render for OnboardingShortcut {
             .when_some(unavailable, |panel, reason| {
                 panel.child(Alert::warning("onboarding-hotkey-platform", reason).small())
             })
-            .when(!disabled && !registered && unavailable.is_none(), |panel| {
+            .when(listening && !disabled && !registered && unavailable.is_none(), |panel| {
                 panel.child(
                     Alert::warning(
                         "onboarding-hotkey-unregistered",

@@ -1,9 +1,11 @@
 use super::{CapturedClipboard, Command, Event, capture::CaptureState};
 use anyhow::{Result, anyhow};
 use clipboard_core::{
-    ContentCategory, History,
+    ContentCategory, History, HistoryScope,
     database::ClipboardItem,
-    preferences::{AppFilterPreference, MonitorTypesPreference, Preferences},
+    preferences::{
+        AppFilterPreference, MonitorTypesPreference, NotificationPreference, Preferences,
+    },
     search::search_excerpt,
 };
 use clipboard_rs::ClipboardContext;
@@ -31,6 +33,10 @@ mod desk_notes;
 mod history;
 mod image_tmp;
 mod retention;
+#[cfg_attr(windows, path = "../../windows/worker/selection_copy.rs")]
+#[cfg_attr(target_os = "macos", path = "../../macos/selection_copy.rs")]
+#[cfg_attr(target_os = "linux", path = "../../linux/selection_copy.rs")]
+mod selection_copy;
 mod settings;
 mod stash;
 pub(crate) mod transient;
@@ -55,6 +61,7 @@ pub(super) struct Worker {
     pub(super) data_dir: PathBuf,
     pub(super) state: Arc<Mutex<CaptureState>>,
     pub(super) monitor_types: MonitorTypesPreference,
+    pub(super) notifications: NotificationPreference,
     pub(super) app_filter: AppFilterPreference,
     pub(super) transient: transient::TransientWindow,
     /// 受控粘贴前暂存的用户剪贴板（决策 0003）；仅在开启恢复时写入。
@@ -63,6 +70,7 @@ pub(super) struct Worker {
     pub(super) favorite_only: bool,
     pub(super) category: ContentCategory,
     pub(super) group_id: Option<i64>,
+    pub(super) source_app: Option<String>,
     pub(super) limit: i64,
     pub(super) offset: i64,
     pub(super) generation: u64,
@@ -126,15 +134,24 @@ impl Worker {
         // Captures insert at the top and shift every position, so a structural
         // refresh re-reads from row zero: no earlier window survives intact.
         let offset = if structural { 0 } else { self.offset };
-        let (items, total) =
-            self.read_page(self.favorite_only, self.category, offset, self.limit)?;
+        let scope = HistoryScope {
+            search: &self.search,
+            favorite_only: self.favorite_only,
+            category: self.category,
+            group_id: self.group_id,
+            source_app: self.source_app.as_deref(),
+        };
+        let (items, total) = self.read_page(scope, offset, self.limit)?;
         // Keep the return page current without changing the worker's active filter.
         // Scrolling Favorites alone cannot change All and needs no companion query.
         let all_page = (self.favorite_only && reason != SnapshotReason::Page)
             .then(|| {
                 self.read_page(
-                    false,
-                    ContentCategory::All,
+                    HistoryScope {
+                        favorite_only: false,
+                        category: ContentCategory::All,
+                        ..scope
+                    },
                     0,
                     clipboard_core::HISTORY_PAGE_ROWS as i64,
                 )
@@ -152,21 +169,13 @@ impl Worker {
 
     fn read_page(
         &self,
-        favorite_only: bool,
-        category: ContentCategory,
+        scope: HistoryScope<'_>,
         offset: i64,
         limit: i64,
     ) -> Result<(Vec<ClipboardItem>, i64)> {
         let mut items = self
             .history
-            .list_page_in_group(
-                &self.search,
-                limit,
-                offset,
-                favorite_only,
-                self.group_id,
-                category,
-            )
+            .list_page(scope, limit, offset)
             .map_err(|error| anyhow!("读取历史记录失败：{error}"))?;
         for item in &mut items {
             if let Some(full) = item.text_content.take()
@@ -174,18 +183,13 @@ impl Worker {
                 && let Some(excerpt) = search_excerpt(
                     &full,
                     item.preview.as_deref().unwrap_or_default(),
-                    &self.search,
+                    scope.search,
                 )
             {
                 item.preview = Some(excerpt);
             }
         }
-        let total = self.history.count_filtered_in_group(
-            &self.search,
-            favorite_only,
-            self.group_id,
-            category,
-        )?;
+        let total = self.history.count_filtered(scope)?;
         Ok((items, total))
     }
 }

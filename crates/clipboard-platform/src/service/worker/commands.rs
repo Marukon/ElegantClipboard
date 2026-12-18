@@ -1,11 +1,12 @@
 use super::super::{
+    LegacyInstallation,
     data::data_size_info,
     file_actions::{item_paths_for_action, open_data_directory, reveal_in_explorer, save_item_as},
 };
 use super::{Command, Event, Worker};
 use crate::{autostart, source_app};
 use anyhow::{Context, Result};
-use clipboard_core::preferences::Preferences;
+use clipboard_core::{HistoryScope, preferences::Preferences};
 use std::path::Path;
 
 impl Worker {
@@ -16,6 +17,7 @@ impl Worker {
                 favorite_only,
                 category,
                 group_id,
+                source_app,
                 limit,
                 offset,
                 generation,
@@ -24,6 +26,7 @@ impl Worker {
                     || favorite_only != self.favorite_only
                     || search != self.search
                     || group_id != self.group_id
+                    || source_app != self.source_app
                     || category != self.category
                 {
                     super::SnapshotReason::Scope
@@ -34,10 +37,30 @@ impl Worker {
                 self.favorite_only = favorite_only;
                 self.category = category;
                 self.group_id = group_id;
+                self.source_app = source_app;
                 self.limit = limit;
                 self.offset = offset;
                 self.generation = generation;
                 return self.send_snapshot(reason);
+            }
+            Command::HistorySources {
+                search,
+                favorite_only,
+                category,
+                group_id,
+                generation,
+            } => {
+                let result = self
+                    .history
+                    .sources(HistoryScope {
+                        search: &search,
+                        favorite_only,
+                        category,
+                        group_id,
+                        source_app: None,
+                    })
+                    .map_err(|error| error.to_string());
+                return self.send_event(Event::HistorySources { generation, result });
             }
             Command::Capture(text) => {
                 self.history.capture_with_media(&text, &self.images_dir)?;
@@ -62,12 +85,10 @@ impl Worker {
                 source,
                 extra,
                 formats,
-                deferred,
+                silent,
                 ..
             } => {
-                // deferred 仅由 service.rs 路由瞬时窗口；到达 worker 的命令一律直通。
-                let _ = deferred;
-                self.handle_observed_capture(content, extra, formats, source)?;
+                self.handle_observed_capture(content, extra, formats, source, silent)?;
                 self.snapshot_pending = true;
                 return self.flush_capture_snapshot();
             }
@@ -93,13 +114,16 @@ impl Worker {
                 self.send_event(Event::SavedAs { id, result })?;
                 return Ok(());
             }
-            Command::PrepareExternalDrag { id, token } => {
-                let result = self
-                    .history
-                    .item(id)
-                    .and_then(|item| crate::external_drag::prepare_external_drag(&item))
-                    .map_err(|error| error.to_string());
-                return self.send_event(Event::ExternalDragPrepared { id, token, result });
+            Command::PrepareExternalDrag {
+                ids,
+                files_only,
+                token,
+            } => {
+                let result =
+                    crate::drag_content::DragContent::load(&self.history, &ids, files_only)
+                        .and_then(crate::external_drag::prepare_content)
+                        .map_err(|error| format!("{error:#}"));
+                return self.send_event(Event::ExternalDragPrepared { token, result });
             }
             Command::Copy { id, mode, purpose } => return self.handle_copy(id, mode, purpose),
             Command::RestoreStashedClipboard {
@@ -147,7 +171,7 @@ impl Worker {
                     .history
                     .edit_text(id, &expected_hash, &new_text, &self.images_dir)
                     .map_err(|error| error.to_string());
-                if matches!(&result, Ok(true)) {
+                if matches!(&result, Ok(Some(_))) {
                     self.snapshot()?;
                 }
                 self.send_event(Event::TextEdited {
@@ -268,6 +292,13 @@ impl Worker {
                     Event::LanguageSaved,
                 );
             }
+            Command::SetGlobalShortcutsEnabled(enabled) => {
+                return self.save_setting(
+                    enabled,
+                    Preferences::set_global_shortcuts_enabled,
+                    Event::GlobalShortcutsEnabledSaved,
+                );
+            }
             Command::SetHotkey(hotkey) => return self.handle_set_hotkey(hotkey),
             Command::SetWindowSize(size) => {
                 return self.save_setting(
@@ -288,6 +319,13 @@ impl Worker {
                     enabled,
                     Preferences::set_auto_reset_state,
                     Event::AutoResetStateSaved,
+                );
+            }
+            Command::SetDragAutoHide(enabled) => {
+                return self.save_setting(
+                    enabled,
+                    Preferences::set_drag_auto_hide,
+                    Event::DragAutoHideSaved,
                 );
             }
             Command::SetSearchAutoFocus(enabled) => {
@@ -372,6 +410,9 @@ impl Worker {
             Command::SetAudio(preference) => {
                 return self.save_setting(preference, Preferences::set_audio, Event::AudioSaved);
             }
+            Command::SetNotifications(preference) => {
+                return self.handle_set_notifications(preference);
+            }
             Command::SetTodoPreference(preference) => {
                 return self.save_setting(
                     preference,
@@ -418,15 +459,7 @@ impl Worker {
                 );
             }
             Command::SetRestoreClipboard(enabled) => {
-                let result = self
-                    .preferences
-                    .set_restore_clipboard(enabled)
-                    .map(|()| enabled)
-                    .map_err(|error| error.to_string());
-                if matches!(result, Ok(false)) {
-                    self.clipboard_stash = None;
-                }
-                return self.send_event(Event::RestoreClipboardSaved(result));
+                return self.handle_set_restore_clipboard(enabled);
             }
             Command::SetSequenceHotkey(shortcut) => {
                 return self.handle_set_sequence_hotkey(shortcut);
@@ -512,11 +545,6 @@ impl Worker {
                 let result = self
                     .history
                     .complete_legacy_migration(&self.data_dir)
-                    .map(|report| super::super::protocol::LegacyMigrationReport {
-                        staged_bytes_removed: report.staged_bytes_removed,
-                        staged_files_removed: report.staged_files_removed,
-                        payloads_cleaned: report.payloads_cleaned,
-                    })
                     .map_err(|error| error.to_string());
                 self.send_event(Event::LegacyMigrationCompleted(result))?;
                 self.snapshot()?;
@@ -547,8 +575,15 @@ impl Worker {
                 self.history.optimize_storage()?;
                 let size = data_size_info(&self.data_dir, &self.images_dir, &self.staged_dir)
                     .context("数据库已整理，但刷新数据占用失败")?;
-                self.send_event(Event::DatabaseOptimized(size))?;
-                return Ok(());
+                let legacy = LegacyInstallation::find(&self.data_dir)
+                    .map_err(|error| format!("数据库已整理，但检查安装目录失败：{error:#}"));
+                return self.send_event(Event::DatabaseOptimized(size, legacy));
+            }
+            Command::CleanLegacyInstallation(legacy) => {
+                legacy
+                    .cleanup(&self.data_dir)
+                    .map_err(|error| anyhow::anyhow!("清理旧版数据失败：{error:#}"))?;
+                return self.send_event(Event::LegacyInstallationCleaned);
             }
             Command::ResetApplication(scope) => {
                 return self.handle_reset_application(scope);

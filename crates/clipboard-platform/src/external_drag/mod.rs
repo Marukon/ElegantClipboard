@@ -1,4 +1,5 @@
 //! Native outbound OLE drag. Never writes to the Windows clipboard.
+mod auto_hide;
 mod data_object;
 mod payload;
 mod source;
@@ -7,8 +8,8 @@ mod tests;
 
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
-use payload::retain_dropped_image;
-pub use payload::{PreparedExternalDrag, prepare_external_drag, prepare_plain_text};
+pub use payload::PreparedExternalDrag;
+pub(crate) use payload::prepare_content;
 use std::{
     cell::Cell,
     sync::{
@@ -67,22 +68,33 @@ pub struct DragInput {
     source: HWND,
     foreground: HWND,
     captured: bool,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl DragInput {
     /// Record the foreground and mouse capture on the source window's UI thread.
-    pub fn start(source: isize) -> Self {
+    pub fn start(
+        source: isize,
+        interceptor: Option<&crate::key_intercept::KeyInterceptor>,
+    ) -> Self {
         let source = HWND(source as *mut _);
+        let foreground = unsafe { GetForegroundWindow() };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if let Some(interceptor) = interceptor {
+            interceptor.track_drag_escape(foreground.0 as isize, &cancelled);
+        }
         Self {
             source,
-            foreground: unsafe { GetForegroundWindow() },
+            foreground,
             captured: unsafe { GetCapture() } == source,
+            cancelled,
         }
     }
 
     /// Check before committing a drop. Normal mouse-up may release capture.
     pub fn interrupted(&self, left_button_down: bool) -> bool {
-        foreground_changed(self.foreground)
+        self.cancelled.load(Ordering::Relaxed)
+            || foreground_changed(self.foreground)
             || (self.captured && left_button_down && unsafe { GetCapture() } != self.source)
     }
 
@@ -178,11 +190,10 @@ fn contains(rect: RECT, pointer: DragPointerState) -> bool {
         && pointer.y < rect.bottom
 }
 
-/// Configure a dedicated preview popup to ignore input and activation.
-/// The caller owns its lifetime and must close/hide it after dragging.
+/// Configure a nonactivating overlay. Drag and hover previews always pass clicks through.
 /// Call every native preview mutation outside all GPUI App/Window/entity borrows:
 /// SetWindowPos and style changes can synchronously dispatch window messages.
-pub fn configure_drag_preview(hwnd: isize) -> Result<()> {
+pub fn configure_drag_preview(hwnd: isize, mouse_passthrough: bool) -> Result<()> {
     validate_window_thread(hwnd)?;
     let hwnd = HWND(hwnd as *mut _);
     unsafe {
@@ -192,14 +203,14 @@ pub fn configure_drag_preview(hwnd: isize) -> Result<()> {
             &DWMNCRP_DISABLED as *const _ as *const std::ffi::c_void,
             size_of_val(&DWMNCRP_DISABLED) as u32,
         )?;
-        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        SetWindowLongPtrW(
-            hwnd,
-            GWL_EXSTYLE,
-            style
-                | (WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT).0
-                    as isize,
-        );
+        let mut style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+            | (WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW).0 as isize;
+        if mouse_passthrough {
+            style |= WS_EX_TRANSPARENT.0 as isize;
+        } else {
+            style &= !(WS_EX_TRANSPARENT.0 as isize);
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style);
         // Layered windows remain invisible until their attributes are initialized.
         SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
         SetWindowPos(
@@ -411,9 +422,10 @@ pub fn run_external_drag(
     }
     let returned = Arc::new(Mutex::new(None));
     let failed = Arc::new(AtomicBool::new(false));
-    let data = data_object::data_object(payload.clone());
+    let data = data_object::data_object(payload);
     let source: IDropSource = source::DragSource {
         foreground: input.foreground.0 as isize,
+        cancelled: input.cancelled.clone(),
         rect,
         has_left: AtomicBool::new(!contains(rect, pointer)),
         returned: Arc::clone(&returned),
@@ -423,6 +435,10 @@ pub fn run_external_drag(
     }
     .into();
     let source_hwnd = HWND(options.source_window as *mut _);
+    let mut panel = options
+        .auto_hide
+        .then(|| auto_hide::SourceGuard::start(source_hwnd, input.foreground, rect, pointer))
+        .transpose()?;
     let had_capture = unsafe { GetCapture() } == source_hwnd;
     if had_capture {
         unsafe { ReleaseCapture() }?;
@@ -446,7 +462,9 @@ pub fn run_external_drag(
         return Ok(outcome);
     }
     if result == DRAGDROP_S_DROP && effect.0 & DROPEFFECT_COPY.0 != 0 {
-        retain_dropped_image(&payload);
+        if let Some(panel) = &mut panel {
+            panel.dropped = true;
+        }
         Ok(ExternalDragOutcome::Dropped)
     } else if result == DRAGDROP_S_CANCEL || result == DRAGDROP_S_DROP {
         Ok(ExternalDragOutcome::Cancelled)

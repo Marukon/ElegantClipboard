@@ -12,31 +12,38 @@ fn text_edit_refreshes_snapshot_and_reports_stale_content() -> Result<()> {
     let (service, events) = Service::start(Some(directory.path().to_owned()), false)?;
     assert!(matches!(next_event(&events), Event::Groups(_)));
     next_snapshot(&events, 0);
-    service.send(Command::EditText {
-        id,
-        expected_hash: hash.clone(),
-        new_text: "after edit".into(),
-        generation: 7,
-    })?;
-    assert_eq!(
-        next_snapshot(&events, 0)[0].preview.as_deref(),
-        Some("after edit")
-    );
+    let edit = |expected_hash: &str, text: &str, generation, changed| {
+        service
+            .send(Command::EditText {
+                id,
+                expected_hash: expected_hash.into(),
+                new_text: text.into(),
+                generation,
+            })
+            .unwrap();
+        if changed {
+            assert_eq!(next_snapshot(&events, 0)[0].preview.as_deref(), Some(text));
+        }
+        match next_event(&events) {
+            Event::TextEdited {
+                id: edited,
+                generation: received,
+                result,
+            } => {
+                assert_eq!((edited, received), (id, generation));
+                result
+            }
+            _ => panic!("expected edit acknowledgement"),
+        }
+    };
+    let committed = edit(&hash, "after edit", 7, true).unwrap().unwrap();
+    assert_eq!(edit(&committed, "after edit", 8, false), Ok(None));
     assert!(matches!(
-        next_event(&events),
-        Event::TextEdited { id: edited, generation: 7, result: Ok(true) } if edited == id
+        edit(&committed, "continued typing", 9, true),
+        Ok(Some(_))
     ));
-    service.send(Command::EditText {
-        id,
-        expected_hash: hash,
-        new_text: "stale overwrite".into(),
-        generation: 8,
-    })?;
-    assert!(matches!(
-        next_event(&events),
-        Event::TextEdited { result: Err(_), .. }
-    ));
-    assert_eq!(History::open(path)?.text(id)?, "after edit");
+    assert!(edit(&hash, "stale overwrite", 10, false).is_err());
+    assert_eq!(History::open(path)?.text(id)?, "continued typing");
     Ok(())
 }
 
@@ -52,6 +59,7 @@ fn worker_serializes_capture_search_and_delete_without_touching_clipboard() -> R
         favorite_only: false,
         category: ContentCategory::All,
         group_id: None,
+        source_app: None,
         limit: PAGE_SIZE,
         offset: 0,
         generation: 1,
@@ -64,6 +72,7 @@ fn worker_serializes_capture_search_and_delete_without_touching_clipboard() -> R
         favorite_only: false,
         category: ContentCategory::All,
         group_id: None,
+        source_app: None,
         limit: PAGE_SIZE,
         offset: 0,
         generation: 2,
@@ -225,6 +234,7 @@ fn worker_keeps_favorite_filter_during_capture_and_toggle() -> Result<()> {
         favorite_only: true,
         category: ContentCategory::All,
         group_id: None,
+        source_app: None,
         limit: PAGE_SIZE,
         offset: 0,
         generation: 1,
@@ -250,6 +260,7 @@ fn worker_keeps_favorite_filter_during_capture_and_toggle() -> Result<()> {
         favorite_only: false,
         category: ContentCategory::All,
         group_id: None,
+        source_app: None,
         limit: PAGE_SIZE,
         offset: 0,
         generation: 2,
@@ -279,6 +290,7 @@ fn worker_set_favorite_add_is_idempotent_and_preserves_history_order() -> Result
         favorite_only: true,
         category: ContentCategory::Text,
         group_id: Some(group.id),
+        source_app: None,
         limit: PAGE_SIZE,
         offset: 0,
         generation: 1,
@@ -303,6 +315,7 @@ fn worker_set_favorite_add_is_idempotent_and_preserves_history_order() -> Result
         favorite_only: true,
         category: ContentCategory::Text,
         group_id: Some(group.id),
+        source_app: None,
         limit: PAGE_SIZE,
         offset: 0,
         generation: 2,
@@ -345,6 +358,7 @@ fn worker_set_favorite_remove_preserves_the_pinned_record() -> Result<()> {
         favorite_only: true,
         category: ContentCategory::All,
         group_id: None,
+        source_app: None,
         limit: PAGE_SIZE,
         offset: 0,
         generation: 1,
@@ -365,6 +379,7 @@ fn worker_set_favorite_remove_preserves_the_pinned_record() -> Result<()> {
         favorite_only: false,
         category: ContentCategory::All,
         group_id: None,
+        source_app: None,
         limit: PAGE_SIZE,
         offset: 0,
         generation: 2,
@@ -411,6 +426,7 @@ fn worker_keeps_category_filter_when_history_changes() -> Result<()> {
         favorite_only: false,
         category: ContentCategory::Text,
         group_id: None,
+        source_app: None,
         limit: PAGE_SIZE,
         offset: 0,
         generation: 1,
@@ -425,6 +441,7 @@ fn worker_keeps_category_filter_when_history_changes() -> Result<()> {
         favorite_only: false,
         category: ContentCategory::Other,
         group_id: None,
+        source_app: None,
         limit: PAGE_SIZE,
         offset: 0,
         generation: 2,
@@ -553,6 +570,7 @@ fn batch_delete_rejects_stale_or_cross_group_selection() -> Result<()> {
         favorite_only: false,
         category: ContentCategory::All,
         group_id: Some(group.id),
+        source_app: None,
         limit: PAGE_SIZE,
         offset: 0,
         generation: 1,
@@ -600,6 +618,7 @@ fn paged_query_returns_the_requested_window_in_list_order() -> Result<()> {
         favorite_only: false,
         category: ContentCategory::All,
         group_id: None,
+        source_app: None,
         limit: clipboard_core::HISTORY_PAGE_ROWS as i64,
         offset,
         generation,

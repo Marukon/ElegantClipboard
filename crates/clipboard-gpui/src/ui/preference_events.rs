@@ -49,16 +49,12 @@ impl ClipboardView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let previous_size = self.fonts.value.card_font_size;
         self.acknowledge_save(
             result,
             |this| &mut this.fonts,
             ("字体保存失败", "Failed to save fonts"),
         );
-        if self.fonts.value.card_font_size != previous_size {
-            self.rebuild_rows_keeping_scroll();
-        }
-        crate::design_system::set_fonts(self.fonts.value.clone(), cx);
+        crate::design_system::set_fonts(&self.fonts.value, cx);
         apply_theme(self.theme, window, cx);
         cx.refresh_windows();
         true
@@ -216,25 +212,8 @@ impl ClipboardView {
                 self.group_name_input.update(cx, |input, cx| {
                     input.set_placeholder(tr(language, "分组名称", "Group name"), window, cx);
                 });
-                let menu_result = if let Some(tray) = &self._tray {
-                    tray::update_menu(tray, language, self.paused, self.monitoring).map(|_| None)
-                } else {
-                    tray::create(
-                        self.tray_sender.clone(),
-                        language,
-                        self.paused,
-                        self.monitoring,
-                    )
-                    .map(Some)
-                };
-                match menu_result {
-                    Ok(tray) => {
-                        if let Some(tray) = tray {
-                            self._tray = Some(tray);
-                            self.tray_enabled.set(true);
-                        }
-                        self.is_error = false;
-                    }
+                match self.refresh_tray_menu() {
+                    Ok(()) => self.is_error = false,
                     Err(error) => {
                         self.set_feedback_message(format!(
                             "{}: {error}",
@@ -319,7 +298,6 @@ impl ClipboardView {
         match result {
             Ok(display) => {
                 self.display.value = display;
-                self.rebuild_rows_keeping_scroll();
                 if !self.active_category_tab_visible() {
                     self.select_category(Some(ContentCategory::All), window, cx);
                 }
@@ -361,6 +339,33 @@ impl ClipboardView {
         } else if self.todos_open {
             self.sync_todo_layout(window, cx);
         }
+        true
+    }
+
+    pub(super) fn apply_notifications_saved(
+        &mut self,
+        result: Result<clipboard_core::preferences::NotificationPreference, String>,
+        cx: &mut App,
+    ) -> bool {
+        self.notification_error = match self.notifications.acknowledge(result) {
+            Ok(()) => {
+                desktop_popup::dismiss(cx);
+                cx.set_global(desktop_notice::DesktopNotices::new(
+                    self.notifications.value,
+                    self.language,
+                ));
+                None
+            }
+            // Save failures must remain visible even if notifications are off.
+            Err(error) => Some(format!(
+                "{}: {error}",
+                tr(
+                    self.language,
+                    "保存通知设置失败",
+                    "Failed to save notification settings"
+                )
+            )),
+        };
         true
     }
 

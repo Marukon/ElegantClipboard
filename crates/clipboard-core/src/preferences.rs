@@ -5,15 +5,19 @@ use serde::{Serialize, de::DeserializeOwned};
 mod backup;
 mod capture_formats;
 mod corner_radius;
+mod display;
 mod fonts;
 pub use fonts::peek_fonts;
 mod hover_preview;
+mod notifications;
 mod snapshot;
 mod types;
 mod window_effect;
-pub(crate) use backup::{WEBDAV_KEYS, prune_non_gpui_settings};
+pub(crate) use backup::{WEBDAV_KEYS, prune_non_gpui_settings, valid_webdav_value};
 pub use capture_formats::CaptureFormatPreference;
+pub use display::*;
 pub use hover_preview::*;
+pub use notifications::*;
 pub use snapshot::PreferenceSnapshot;
 pub use types::*;
 
@@ -24,11 +28,13 @@ const CORNER_RADIUS_KEY: &str = "gpui_corner_radius";
 const CARD_CORNER_KEY: &str = "gpui_card_corner";
 const LANGUAGE_KEY: &str = "gpui_language";
 const HOTKEY_KEY: &str = "gpui_hotkey";
+const GLOBAL_SHORTCUTS_KEY: &str = "gpui_global_shortcuts_enabled";
 const PANEL_KEYBOARD_CAPTURE_KEY: &str = "gpui_panel_keyboard_capture";
 const CAPTURE_PAUSED_KEY: &str = "gpui_capture_paused";
 const WINDOW_SIZE_KEY: &str = "gpui_window_size";
 const PERSIST_WINDOW_SIZE_KEY: &str = "gpui_persist_window_size";
 const AUTO_RESET_STATE_KEY: &str = "gpui_auto_reset_state";
+const DRAG_AUTO_HIDE_KEY: &str = "gpui_drag_auto_hide";
 const SEARCH_AUTO_FOCUS_KEY: &str = "gpui_search_auto_focus";
 const SEARCH_AUTO_CLEAR_KEY: &str = "gpui_search_auto_clear";
 const PASTE_CLOSE_WINDOW_KEY: &str = "gpui_paste_close_window";
@@ -46,6 +52,7 @@ const CAPTURE_FORMATS_KEY: &str = "gpui_capture_formats";
 const APP_FILTER_KEY: &str = "gpui_app_filter";
 const ONBOARDING_COMPLETED_KEY: &str = "gpui_onboarding_completed";
 const AUDIO_KEY: &str = "gpui_audio";
+const NOTIFICATIONS_KEY: &str = "gpui_notifications";
 const TODO_KEY: &str = "gpui_todo";
 const WINDOW_EFFECT_KEY: &str = "gpui_window_effect";
 const DEDUP_STRATEGY_KEY: &str = "gpui_dedup_strategy";
@@ -126,20 +133,34 @@ impl Preferences {
             Some("orange") => ThemeColor::VibrantOrange,
             Some("cyan") => ThemeColor::Cyan,
             Some("rouge") => ThemeColor::Rouge,
-            _ => ThemeColor::GoogleBlue,
+            Some(value) if value.starts_with('#') && value.len() == 7 => {
+                let hex = &value[1..];
+                if hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    && let Ok(rgb) = u32::from_str_radix(hex, 16)
+                {
+                    let [_, r, g, b] = rgb.to_be_bytes();
+                    ThemeColor::Custom([r, g, b])
+                } else {
+                    ThemeColor::default()
+                }
+            }
+            _ => ThemeColor::default(),
         })
     }
 
     pub fn set_theme_color(&self, color: ThemeColor) -> Result<()> {
-        Ok(self.repository.set(
-            THEME_COLOR_KEY,
-            match color {
-                ThemeColor::VibrantOrange => "orange",
-                ThemeColor::Cyan => "cyan",
-                ThemeColor::Rouge => "rouge",
-                ThemeColor::GoogleBlue => "google_blue",
-            },
-        )?)
+        let custom;
+        let value = match color {
+            ThemeColor::VibrantOrange => "orange",
+            ThemeColor::Cyan => "cyan",
+            ThemeColor::Rouge => "rouge",
+            ThemeColor::GoogleBlue => "google_blue",
+            ThemeColor::Custom([r, g, b]) => {
+                custom = format!("#{r:02X}{g:02X}{b:02X}");
+                &custom
+            }
+        };
+        Ok(self.repository.set(THEME_COLOR_KEY, value)?)
     }
 
     pub fn language(&self) -> Result<LanguagePreference> {
@@ -157,6 +178,14 @@ impl Preferences {
                 LanguagePreference::English => "en",
             },
         )?)
+    }
+
+    pub fn global_shortcuts_enabled(&self) -> Result<bool> {
+        self.bool_pref(GLOBAL_SHORTCUTS_KEY, true)
+    }
+
+    pub fn set_global_shortcuts_enabled(&self, enabled: bool) -> Result<()> {
+        self.set_bool_pref(GLOBAL_SHORTCUTS_KEY, enabled)
     }
 
     pub fn hotkey(&self) -> Result<HotkeyPreference> {
@@ -229,6 +258,14 @@ impl Preferences {
         self.set_bool_pref(AUTO_RESET_STATE_KEY, enabled)
     }
 
+    pub fn drag_auto_hide(&self) -> Result<bool> {
+        self.bool_pref(DRAG_AUTO_HIDE_KEY, false)
+    }
+
+    pub fn set_drag_auto_hide(&self, enabled: bool) -> Result<()> {
+        self.set_bool_pref(DRAG_AUTO_HIDE_KEY, enabled)
+    }
+
     pub fn search_auto_focus(&self) -> Result<bool> {
         self.bool_pref(SEARCH_AUTO_FOCUS_KEY, false)
     }
@@ -246,7 +283,7 @@ impl Preferences {
     }
 
     pub fn panel_keyboard_capture(&self) -> Result<bool> {
-        self.bool_pref(PANEL_KEYBOARD_CAPTURE_KEY, true)
+        self.bool_pref(PANEL_KEYBOARD_CAPTURE_KEY, false)
     }
 
     pub fn set_panel_keyboard_capture(&self, enabled: bool) -> Result<()> {

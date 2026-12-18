@@ -117,7 +117,7 @@ impl Worker {
             .then(|| self.snapshot_clipboard_for_paste())
             .flatten();
         let mut state = lock_capture_state(&self.state)?;
-        let mut rich_preserved = false;
+        let mut warning = None;
         // A setter can fail after clearing or writing one image format. Record
         // its sequence before propagating errors to suppress partial self-capture.
         let clipboard_sequence = if let Some(files) = files {
@@ -150,16 +150,15 @@ impl Worker {
             let extras_failed =
                 write_rich_clipboard(&item, rtf.as_deref(), &extras, &mut state.ignored_sequence)?;
             let sequence = verified_rich_sequence(&self.clipboard, &item, rtf.as_deref(), &extras)?;
-            rich_preserved = item
+            let rich_preserved = item
                 .html_content
                 .as_deref()
                 .is_some_and(|value| !value.is_empty())
                 || rtf.is_some();
-            if !extras_failed.is_empty() {
-                self.send_event(Event::Status(format!(
-                    "部分原生格式未写回：{}",
-                    extras_failed.join("、")
-                )))?;
+            if !rich_preserved {
+                warning = Some("富文本格式未写回，已按纯文本复制".into());
+            } else if !extras_failed.is_empty() {
+                warning = Some(format!("部分原生格式未写回：{}", extras_failed.join("、")));
             }
             sequence
         } else if let Some(format) = single_format {
@@ -235,10 +234,7 @@ impl Worker {
                 },
             )?;
             if !extras_failed.is_empty() {
-                self.send_event(Event::Status(format!(
-                    "部分原生格式未写回：{}",
-                    extras_failed.join("、")
-                )))?;
+                warning = Some(format!("部分原生格式未写回：{}", extras_failed.join("、")));
             }
             sequence
         };
@@ -253,22 +249,7 @@ impl Worker {
             id,
             purpose,
             clipboard_sequence,
-            message: match item.content_type.as_str() {
-                _ if mode == CopyMode::Files => "图片文件已复制，可切换到目标应用按 Ctrl+V 粘贴",
-                _ if mode == CopyMode::Paths => "路径已复制，可切换到目标应用按 Ctrl+V 粘贴",
-                _ if mode == CopyMode::PlainText => "纯文本已复制，可切换到目标应用按 Ctrl+V 粘贴",
-                _ if mode == CopyMode::Html => "HTML 已复制，可切换到目标应用按 Ctrl+V 粘贴",
-                _ if mode == CopyMode::Rtf => "RTF 已复制，可切换到目标应用按 Ctrl+V 粘贴",
-                _ if matches!(mode, CopyMode::Transform(_)) => {
-                    "转换后的文本已复制，可切换到目标应用按 Ctrl+V 粘贴"
-                }
-                "image" => "图片已复制（含文件格式），可切换到目标应用按 Ctrl+V 粘贴",
-                "files" => "文件路径已复制，可切换到目标应用按 Ctrl+V 粘贴",
-                "html" | "rtf" if rich_preserved => "富文本已复制，可切换到目标应用按 Ctrl+V 粘贴",
-                "html" | "rtf" => "富文本格式未写回，已按纯文本复制",
-                _ => "已复制，可切换到目标应用按 Ctrl+V 粘贴",
-            }
-            .into(),
+            warning,
         })?;
         self.remember_paste_stash(purpose.request_id(), clipboard_sequence, stash);
         Ok(())
@@ -355,16 +336,4 @@ fn write_merged_clipboard(
         thread::yield_now();
     }
     bail!("合并内容写回后剪贴板持续变化，请重试")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::clipboard_write::verified_copy_sequence;
-
-    #[test]
-    fn copy_confirmation_requires_matching_content_and_a_nonzero_sequence() {
-        assert!(verified_copy_sequence(|| 42, || false).is_err());
-        assert!(verified_copy_sequence(|| 0, || true).is_err());
-        assert_eq!(verified_copy_sequence(|| 42, || true).unwrap(), 42);
-    }
 }

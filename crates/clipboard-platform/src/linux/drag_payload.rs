@@ -1,51 +1,39 @@
-use anyhow::{Context, Result, bail};
-use clipboard_core::{History, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, database::ClipboardItem};
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use crate::drag_content::{DragContent, DropFiles, read_image};
+use anyhow::{Result, bail};
+use clipboard_core::MAX_IMAGE_PIXELS;
+use std::{path::Path, sync::Arc};
 
 type EncodedFormat = (&'static str, Arc<[u8]>);
 
 #[derive(Clone, Debug)]
 pub struct PreparedExternalDrag {
     pub(super) formats: Arc<Vec<EncodedFormat>>,
-    files: Option<Arc<[PathBuf]>>,
+    files: Option<Arc<DropFiles>>,
 }
 
 impl PreparedExternalDrag {
-    pub fn file_paths(&self) -> Option<&[PathBuf]> {
+    pub(crate) fn dropped_files(&self) -> Option<&DropFiles> {
         self.files.as_deref()
     }
 }
 
-pub fn prepare_external_drag(item: &ClipboardItem) -> Result<PreparedExternalDrag> {
+pub(crate) fn prepare_content(content: DragContent) -> Result<PreparedExternalDrag> {
     let mut formats: Vec<EncodedFormat> = Vec::new();
     let mut files = None;
-    match item.content_type.as_str() {
-        "files" => {
-            let paths = History::file_paths_for_copy(item)?;
-            formats.push(("text/uri-list", file_uris(&paths)?.into()));
-            files = Some(
-                paths
-                    .into_iter()
-                    .map(PathBuf::from)
-                    .collect::<Vec<_>>()
-                    .into(),
-            );
+    match content {
+        DragContent::Files(entries) => {
+            let drop = DropFiles::materialize(&entries)?;
+            formats.push(("text/uri-list", file_uris(&drop.paths)?.into()));
+            files = Some(Arc::new(drop));
         }
-        "image" => {
-            let path = item
-                .image_path
-                .as_deref()
-                .context("Image path is missing")?;
-            let metadata = std::fs::metadata(path)?;
-            if !metadata.is_file() || metadata.len() > MAX_IMAGE_BYTES as u64 {
-                bail!("Drag image is invalid or exceeds 50 MiB");
-            }
-            formats.push(("text/uri-list", file_uris(&[path.to_owned()])?.into()));
-            files = Some(vec![PathBuf::from(path)].into());
-            let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
+        DragContent::Image(path) => {
+            formats.push((
+                "text/uri-list",
+                file_uris(std::slice::from_ref(&path))?.into(),
+            ));
+            let bytes = read_image(Path::new(&path))?;
+            let mut reader =
+                image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
             let mut limits = image::Limits::default();
             limits.max_alloc = Some(MAX_IMAGE_PIXELS * 4);
             reader.limits(limits);
@@ -57,24 +45,24 @@ pub fn prepare_external_drag(item: &ClipboardItem) -> Result<PreparedExternalDra
             image.write_to(&mut png, image::ImageFormat::Png)?;
             formats.push(("image/png", png.into_inner().into()));
         }
-        "text" | "url" | "html" | "rtf" => {
-            if let Some(text) = item.text_content.as_deref().filter(|text| !text.is_empty()) {
-                let bytes: Arc<[u8]> = text.as_bytes().into();
+        DragContent::Text {
+            text, html, rtf, ..
+        } => {
+            if let Some(text) = text {
+                let bytes: Arc<[u8]> = text.into_bytes().into();
                 formats.push(("text/plain;charset=utf-8", bytes.clone()));
                 formats.push(("UTF8_STRING", bytes));
             }
-            if let Some(html) = item.html_content.as_deref().filter(|text| !text.is_empty()) {
-                formats.push(("text/html", html.as_bytes().into()));
+            if let Some(html) = html {
+                formats.push(("text/html", html.into_bytes().into()));
             }
-            if let Some(rtf) = item
-                .rtf_content
+            if let Some(rtf) = rtf
                 .as_deref()
                 .and_then(clipboard_core::rich::decode_rtf_for_clipboard)
             {
                 formats.push(("text/rtf", rtf.into()));
             }
         }
-        kind => bail!("Unsupported drag item type: {kind}"),
     }
     if formats.is_empty() {
         bail!("Item has no transferable content");
@@ -82,21 +70,6 @@ pub fn prepare_external_drag(item: &ClipboardItem) -> Result<PreparedExternalDra
     Ok(PreparedExternalDrag {
         formats: Arc::new(formats),
         files,
-    })
-}
-
-pub fn prepare_plain_text(text: &str) -> Result<PreparedExternalDrag> {
-    let text = text.trim();
-    if text.is_empty() {
-        bail!("Item has no transferable content");
-    }
-    let bytes: Arc<[u8]> = text.as_bytes().into();
-    Ok(PreparedExternalDrag {
-        formats: Arc::new(vec![
-            ("text/plain;charset=utf-8", bytes.clone()),
-            ("UTF8_STRING", bytes),
-        ]),
-        files: None,
     })
 }
 

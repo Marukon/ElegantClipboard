@@ -1,5 +1,5 @@
 use super::super::*;
-use drag_visual::HistoryCardSnapshot;
+use drag_visual::{CardSurface, HistoryCardSnapshot};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Progress {
@@ -129,23 +129,30 @@ impl OnboardingFavorites {
                 .into_any_element()
         } else {
             TabBar::new("onboarding-favorite-tabs")
-                .segmented()
                 .w_full()
                 .h(px(visual::CONTROL_HEIGHT))
-                .last_empty_space(div().w_0())
                 .selected_index(usize::from(self.favorites_only))
                 .children(
                     [
                         tr(language, "全部", "All"),
                         tr(language, "收藏", "Favorites"),
                     ]
-                    .map(|label| Tab::new().label(label).flex_1()),
+                    .map(|label| {
+                        Tab::new()
+                            .h(px(visual::CONTROL_HEIGHT))
+                            .aria_label(label)
+                            .child(visual::segmented::label(
+                                label,
+                                visual::FILTER_LABEL_SIZE.to_pixels(cx.theme().font_size),
+                            ))
+                            .flex_1()
+                    }),
                 )
                 .on_click(cx.listener(|this, index: &usize, _, cx| {
                     this.favorites_only = *index == 1;
                     cx.notify();
                 }))
-                .into_any_element()
+                .map(visual::segmented::render)
         }
     }
 
@@ -170,7 +177,7 @@ impl OnboardingFavorites {
                 });
                 cx.new(|_| preview)
             })
-            .child(self.sample.surface(false, None, cx))
+            .child(self.sample.surface(CardSurface::Sample, cx))
             .child(
                 canvas(
                     move |bounds, _, _| dimensions.set(bounds.size),
@@ -311,7 +318,7 @@ impl Render for FavoritePreview {
         div()
             .w(self.dimensions.width)
             .h(self.dimensions.height)
-            .child(self.sample.surface(true, hint, cx))
+            .child(self.sample.surface(CardSurface::Drag(hint), cx))
     }
 }
 

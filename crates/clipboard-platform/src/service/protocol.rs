@@ -1,19 +1,19 @@
-use super::{TranslationCommand, TranslationEvent};
-use crate::source_app;
-use crate::update::ReleaseInfo;
+use super::{DataSizeInfo, LegacyInstallation, TranslationCommand, TranslationEvent};
 use crate::webdav::{WebDavAction, WebDavConfig, WebDavReport};
+use crate::{source_app, update::ReleaseInfo};
 use anyhow::Result;
 use clipboard_core::{
     ContentCategory, DeletionOutcome, NativeFormatCapture, PreviewContent, TextTransform, Todo,
     TodoDeskNote, TodoReminder, TodoStatus,
     backup::BackupReport,
     database::{ClipboardItem, Group},
+    legacy_migration::LegacyMigrationReport,
     preferences::{
         AppFilterPreference, AudioPreference, CaptureFormatPreference, CardCornerPreference,
         CornerRadiusPreference, DedupStrategy, DisplayPreference, FontPreference, HotkeyPreference,
-        HoverPreviewPreference, LanguagePreference, MonitorTypesPreference, PasteDeliveryMode,
-        PasteKeyPreference, PasteShortcutConfig, ThemeColor, ThemePreference, TodoPreference,
-        WindowEffectPreference, WindowPositionPreference, WindowSizePreference,
+        HoverPreviewPreference, LanguagePreference, MonitorTypesPreference, NotificationPreference,
+        PasteDeliveryMode, PasteKeyPreference, PasteShortcutConfig, ThemeColor, ThemePreference,
+        TodoPreference, WindowEffectPreference, WindowPositionPreference, WindowSizePreference,
     },
     retention::RetentionPolicy,
 };
@@ -101,12 +101,22 @@ pub enum Command {
         favorite_only: bool,
         category: ContentCategory,
         group_id: Option<i64>,
+        source_app: Option<String>,
         limit: i64,
         offset: i64,
         generation: u64,
     },
+    /// 来源列表的请求代次独立于当前历史分页。
+    HistorySources {
+        search: String,
+        favorite_only: bool,
+        category: ContentCategory,
+        group_id: Option<i64>,
+        generation: u64,
+    },
     PrepareExternalDrag {
-        id: i64,
+        ids: Vec<i64>,
+        files_only: bool,
         token: u64,
     },
     Copy {
@@ -203,11 +213,13 @@ pub enum Command {
     SetCardCorner(CardCornerPreference),
     SetFonts(FontPreference),
     SetLanguage(LanguagePreference),
+    SetGlobalShortcutsEnabled(bool),
     SetHotkey(HotkeyPreference),
     SetPanelKeyboardCapture(bool),
     SetWindowSize(WindowSizePreference),
     SetPersistWindowSize(bool),
     SetAutoResetState(bool),
+    SetDragAutoHide(bool),
     SetSearchAutoFocus(bool),
     SetSearchAutoClear(bool),
     SetPasteCloseWindow(bool),
@@ -220,6 +232,7 @@ pub enum Command {
     SetHoverPreview(HoverPreviewPreference),
     SetDisplay(DisplayPreference),
     SetAudio(AudioPreference),
+    SetNotifications(NotificationPreference),
     SetTodoPreference(TodoPreference),
     SetRetention {
         policy: RetentionPolicy,
@@ -287,6 +300,7 @@ pub enum Command {
     QueryDataSize,
     QueryDailyCounts(String),
     OptimizeDatabase,
+    CleanLegacyInstallation(LegacyInstallation),
     /// 按勾选范围重置：设置 / 保存位置 / 历史。
     ResetApplication(ResetApplicationScope),
     OpenDataDirectory,
@@ -326,9 +340,10 @@ pub enum Command {
         extra: Vec<NativeFormatCapture>,
         /// 实际采集的原生格式名称，与可还原的额外载荷独立。
         formats: Vec<String>,
-        /// true 仅来自真实 watcher：先进 300ms 瞬时确认窗口；
-        /// 测试与 smoke 注入 false 直接入库。
+        /// 真实 watcher 先进 300ms 瞬时确认窗口；测试注入 false 直接入库。
         deferred: bool,
+        /// 启动时已有的内容或读取降级的内容仍入库，但不提示复制成功。
+        silent: bool,
     },
     /// 会话日志开关；panic.log 不受影响。
     SetDiagnosticsEnabled(bool),
@@ -438,7 +453,9 @@ impl Command {
             Self::Pause(_) => Some(FailureKind::Pause),
             Self::QueryDataSize => Some(FailureKind::DataSize),
             Self::QueryDailyCounts(_) => Some(FailureKind::Other),
-            Self::OptimizeDatabase => Some(FailureKind::DatabaseMaintenance),
+            Self::OptimizeDatabase | Self::CleanLegacyInstallation(_) => {
+                Some(FailureKind::DatabaseMaintenance)
+            }
             Self::ResetApplication(_) => Some(FailureKind::ResetSettings),
             Self::CheckUpdate | Self::DownloadUpdate(_) | Self::InstallUpdate(_) => {
                 Some(FailureKind::Update)
@@ -451,7 +468,6 @@ impl Command {
 
 pub enum Event {
     ExternalDragPrepared {
-        id: i64,
         token: u64,
         result: Result<crate::external_drag::PreparedExternalDrag, String>,
     },
@@ -476,12 +492,17 @@ pub enum Event {
         all_page: Option<(Vec<ClipboardItem>, i64)>,
         generation: u64,
     },
+    HistorySources {
+        generation: u64,
+        result: Result<Vec<clipboard_core::HistorySource>, String>,
+    },
     Status(String),
+    ClipboardCaptured,
     Copied {
         id: i64,
         purpose: CopyPurpose,
         clipboard_sequence: u32,
-        message: String,
+        warning: Option<String>,
     },
     Merged {
         purpose: CopyPurpose,
@@ -506,7 +527,7 @@ pub enum Event {
     TextEdited {
         id: i64,
         generation: u64,
-        result: Result<bool, String>,
+        result: Result<Option<String>, String>,
     },
     SavedAs {
         id: i64,
@@ -531,11 +552,13 @@ pub enum Event {
     UpdateDownloaded(Result<PathBuf, String>),
     UpdateInstallStarted(Result<(), String>),
     LanguageSaved(Result<LanguagePreference, String>),
+    GlobalShortcutsEnabledSaved(Result<bool, String>),
     HotkeySaved(Result<HotkeyPreference, String>),
     PanelKeyboardCaptureSaved(Result<bool, String>),
     WindowSizeSaved(Result<WindowSizePreference, String>),
     PersistWindowSizeSaved(Result<bool, String>),
     AutoResetStateSaved(Result<bool, String>),
+    DragAutoHideSaved(Result<bool, String>),
     SearchAutoFocusSaved(Result<bool, String>),
     SearchAutoClearSaved(Result<bool, String>),
     PasteCloseWindowSaved(Result<bool, String>),
@@ -552,6 +575,7 @@ pub enum Event {
     HoverPreviewSaved(Result<HoverPreviewPreference, String>),
     DisplaySaved(Result<DisplayPreference, String>),
     AudioSaved(Result<AudioPreference, String>),
+    NotificationsSaved(Result<NotificationPreference, String>),
     TodoPreferenceSaved(Result<TodoPreference, String>),
     RetentionSaved(Result<(RetentionPolicy, DeletionOutcome), String>),
     MonitorTypesSaved(Result<MonitorTypesPreference, String>),
@@ -581,7 +605,8 @@ pub enum Event {
     AutostartSaved(Result<bool, String>),
     DataSize(Result<DataSizeInfo, String>),
     DailyCounts(Result<Vec<(String, i64)>, String>),
-    DatabaseOptimized(DataSizeInfo),
+    DatabaseOptimized(DataSizeInfo, Result<Option<LegacyInstallation>, String>),
+    LegacyInstallationCleaned,
     ApplicationSettingsReset(Result<ResetApplicationScope, String>),
     BackupExported(Result<BackupReport, String>),
     WebDavConfigured(Result<Box<WebDavConfig>, String>),
@@ -610,21 +635,4 @@ pub struct LegacyMigrationStatus {
     pub staged_bytes: u64,
     pub staged_count: u64,
     pub residual_payloads: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LegacyMigrationReport {
-    pub staged_bytes_removed: u64,
-    pub staged_files_removed: u64,
-    pub payloads_cleaned: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DataSizeInfo {
-    pub database_bytes: u64,
-    pub image_bytes: u64,
-    pub image_count: u64,
-    pub staged_bytes: u64,
-    pub staged_count: u64,
-    pub total_bytes: u64,
 }

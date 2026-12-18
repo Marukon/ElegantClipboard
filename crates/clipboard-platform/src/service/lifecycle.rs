@@ -6,6 +6,7 @@ use super::{
     queue::{CaptureFeedback, CommandQueue},
     worker::{TranslationWorker, WebDavWorker, Worker},
 };
+use crate::credentials;
 use crate::instance::InstanceSignal;
 use crate::sequence::current_sequence;
 use crate::translation::TranslationConfig;
@@ -31,6 +32,9 @@ use std::{
 
 pub struct Service {
     commands: Arc<CommandQueue>,
+    drag_files: mpsc::Sender<crate::drag_content::DropFileLease>,
+    #[cfg(target_os = "linux")]
+    drag_history: History,
     stop: Arc<AtomicBool>,
     shutdown: Option<WatcherShutdown>,
     watcher: Option<JoinHandle<()>>,
@@ -107,20 +111,39 @@ impl Service {
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let webdav_settings = SettingsRepository::new(&db);
-        let initial_webdav = WebDavConfig::load(&webdav_settings)?;
+        let (initial_webdav, webdav_available) = credentials::startup(
+            "WebDAV",
+            WebDavConfig::load(&webdav_settings),
+            &mut initial_data_warning,
+        );
         let initial_webdav_last_sync = webdav_settings.get(LAST_SYNC_KEY)?;
-        let webdav = WebDavWorker::new(initial_webdav.clone(), webdav_settings, stop.clone());
+        let webdav = WebDavWorker::new(
+            initial_webdav.clone(),
+            webdav_settings,
+            stop.clone(),
+            webdav_available,
+        );
         let translation_settings = SettingsRepository::new(&db);
-        let initial_translation = TranslationConfig::load(&translation_settings)?;
+        let (initial_translation, translation_available) = credentials::startup(
+            "翻译",
+            TranslationConfig::load(&translation_settings),
+            &mut initial_data_warning,
+        );
         let translation = TranslationWorker::new(
             initial_translation.clone(),
             translation_settings,
             stop.clone(),
+            translation_available,
         );
         let monitor_types = initial_preferences.monitor_types;
+        let notifications = initial_preferences.notifications;
         let app_filter = initial_preferences.app_filter.clone();
+        let (drag_files, dropped_files) = mpsc::channel();
         let mut service = Self {
             commands: commands.clone(),
+            drag_files,
+            #[cfg(target_os = "linux")]
+            drag_history: History::new(&db),
             stop: stop.clone(),
             shutdown: None,
             watcher: None,
@@ -155,6 +178,7 @@ impl Service {
                     data_dir: worker_data_dir,
                     state: worker_state,
                     monitor_types,
+                    notifications,
                     app_filter,
                     transient: super::worker::transient::TransientWindow::new(),
                     clipboard_stash: None,
@@ -162,6 +186,7 @@ impl Service {
                     favorite_only: false,
                     category: ContentCategory::All,
                     group_id: None,
+                    source_app: None,
                     limit: clipboard_core::HISTORY_PAGE_ROWS as i64,
                     offset: 0,
                     generation: 0,
@@ -179,11 +204,21 @@ impl Service {
                 }
                 let mut retention_checked = std::time::Instant::now();
                 let mut todo_clock = super::todo_clock::TodoClock::new();
+                // The worker wakes at least every 250 ms. Dropping it also removes
+                // unexpired exports on early quit/restart, unlike a detached timer.
+                let mut drag_leases = std::collections::VecDeque::new();
                 if let Err(error) = worker.send_groups().and_then(|_| worker.snapshot()) {
                     let _ = worker.events.send_blocking(Event::Error(error.to_string()));
                 }
                 loop {
                     if !stop.load(Ordering::Acquire) {
+                        drag_leases.extend(dropped_files.try_iter());
+                        while drag_leases
+                            .front()
+                            .is_some_and(|(until, _)| *until <= std::time::Instant::now())
+                        {
+                            drag_leases.pop_front();
+                        }
                         if let Err(error) = todo_clock.tick(&worker) {
                             worker_feedback.error(format!("检查待办提醒失败：{error}"));
                         }
@@ -237,6 +272,7 @@ impl Service {
                                 extra,
                                 formats,
                                 deferred: true,
+                                silent,
                             } = command
                             {
                                 for flushed in worker.transient.push(
@@ -246,6 +282,7 @@ impl Service {
                                         extra,
                                         formats,
                                         source,
+                                        silent,
                                         std::time::Instant::now(),
                                     )
                                     .hold_permit(permit),
@@ -255,6 +292,7 @@ impl Service {
                                         flushed.extra,
                                         flushed.formats,
                                         flushed.source,
+                                        flushed.silent,
                                     ) {
                                         worker_feedback.error(error.to_string());
                                     }
@@ -308,6 +346,7 @@ impl Service {
             let (shutdown, watcher) = super::watcher::start(
                 WatchHandler {
                     clipboard,
+                    startup_sequence: None,
                     state,
                     commands,
                     events: events.clone(),
@@ -327,6 +366,36 @@ impl Service {
             }
         }
         Ok((service, outgoing))
+    }
+
+    pub fn retain_dropped_files(&self, payload: &crate::external_drag::PreparedExternalDrag) {
+        if let Some(files) = payload.dropped_files() {
+            files.retain(&self.drag_files);
+        }
+    }
+
+    /// Wayland requires paths synchronously on the edge-crossing pointer event.
+    #[cfg(target_os = "linux")]
+    pub fn wayland_drag_files(
+        &self,
+        ids: &[i64],
+        files_only: bool,
+    ) -> Result<crate::drag_types::WaylandFiles> {
+        use crate::drag_content::{DragContent, DragFile, DropFiles};
+        let files = match DragContent::load(&self.drag_history, ids, files_only || ids.len() == 1)?
+        {
+            DragContent::Files(files) => files,
+            DragContent::Text {
+                kind: clipboard_core::database::ContentType::Text,
+                text: Some(text),
+                ..
+            } => vec![DragFile::Text(text)],
+            _ => anyhow::bail!("Wayland 仅支持文件拖放"),
+        };
+        Ok(crate::drag_types::WaylandFiles(
+            DropFiles::materialize(&files)?,
+            self.drag_files.clone(),
+        ))
     }
 
     pub fn send(&self, command: Command) -> Result<()> {
@@ -367,9 +436,13 @@ fn deliver_transient_due(worker: &mut Worker, feedback: &CaptureFeedback) {
         drop(state);
     }
     for entry in deliver {
-        if let Err(error) =
-            worker.handle_observed_capture(entry.content, entry.extra, entry.formats, entry.source)
-        {
+        if let Err(error) = worker.handle_observed_capture(
+            entry.content,
+            entry.extra,
+            entry.formats,
+            entry.source,
+            entry.silent,
+        ) {
             feedback.error(error.to_string());
         } else {
             worker.snapshot_pending = true;

@@ -1,13 +1,16 @@
-use super::settings_common::{
-    help_tooltip, owner_state, settings_field, settings_inline, settings_number_field,
-    settings_stack,
-};
+use super::list_surface::{ChoiceList, choice_index};
+use super::settings_common::{form_control, owner_state};
+use super::settings_fields::{SettingLabel, label_with_tooltip, settings_form};
 use super::*;
 use clipboard_core::preferences::FontPreference;
+use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::Button;
+use gpui_kit::component::form::Field;
 use gpui_kit::component::input::NumberInput;
-use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
+use gpui_kit::component::searchable_list::SearchableListItem;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use gpui_kit::component::setting::SettingItem;
+use gpui_kit::component::tooltip::Tooltip;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FontPickerTarget {
@@ -17,6 +20,57 @@ pub(super) enum FontPickerTarget {
 }
 
 impl FontPickerTarget {
+    fn labels(self) -> [SettingLabel; 3] {
+        match self {
+            Self::Ui => [
+                ("界面字体", "Interface font"),
+                ("界面字号", "Interface font size"),
+                ("设置与菜单文字", "Settings and menu text"),
+            ],
+            Self::Card => [
+                ("卡片字体", "Card font"),
+                ("卡片字号", "Card font size"),
+                ("历史卡片标题与正文", "History card title and body"),
+            ],
+            Self::Preview => [
+                ("预览字体", "Preview font"),
+                ("预览字号", "Preview font size"),
+                ("悬停预览与详情", "Hover preview and details"),
+            ],
+        }
+    }
+
+    fn label(self, title: &'static str, sample: &'static str, cx: &App) -> Stateful<Div> {
+        label_with_tooltip(title, cx, move |window, cx| {
+            Tooltip::element(move |_, cx| {
+                let fonts = crate::design_system::active_fonts(cx);
+                let font = match self {
+                    Self::Ui => &fonts.ui,
+                    Self::Card => &fonts.card,
+                    Self::Preview => &fonts.preview,
+                };
+                v_flex()
+                    .py_0p5()
+                    .gap_1()
+                    .font_normal()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(sample),
+                    )
+                    .child(
+                        div()
+                            .font_family(font.family.clone())
+                            .text_size(font.size)
+                            .line_height(relative(1.4))
+                            .child("Aa 123 中文"),
+                    )
+            })
+            .build(window, cx)
+        })
+    }
+
     fn default_label(self, language: LanguagePreference) -> &'static str {
         match self {
             Self::Ui => tr(language, "系统默认", "System default"),
@@ -45,20 +99,25 @@ impl SearchableListItem for FontItem {
     }
 }
 
-pub(super) type FontSelectState = SelectState<SearchableVec<FontItem>>;
+pub(super) type FontSelectState = SelectState<ChoiceList<FontItem>>;
 
-fn font_items(default_label: &'static str, saved_family: &str) -> Vec<FontItem> {
+fn font_items(default_label: &'static str, saved_family: &str) -> (ChoiceList<FontItem>, usize) {
     let families = crate::fonts::system_font_families();
-    let families = &families[..families.len().min(400)];
-    let include_saved =
-        !saved_family.is_empty() && !families.iter().any(|name| name.as_str() == saved_family);
-    let mut items = Vec::with_capacity(families.len() + 1 + usize::from(include_saved));
+    let selected = if saved_family.is_empty() {
+        Some(0)
+    } else {
+        families
+            .iter()
+            .position(|name| name.as_str() == saved_family)
+            .map(|ix| ix + 1)
+    };
+    let mut items = Vec::with_capacity(families.len() + 1 + usize::from(selected.is_none()));
     items.push(FontItem {
         family: "".into(),
         label: default_label.into(),
     });
     // Keep saved fonts selectable even if uninstalled or outside the displayed list.
-    if include_saved {
+    if selected.is_none() {
         let family: SharedString = saved_family.into();
         items.push(FontItem {
             label: family.clone(),
@@ -69,7 +128,7 @@ fn font_items(default_label: &'static str, saved_family: &str) -> Vec<FontItem> 
         family: name.clone(),
         label: name.clone(),
     }));
-    items
+    (ChoiceList::new(items), selected.unwrap_or(1))
 }
 
 fn saved_family(fonts: &FontPreference, target: FontPickerTarget) -> &str {
@@ -100,25 +159,15 @@ impl SettingsWindowView {
         cx: &mut Context<Self>,
     ) -> (Entity<FontSelectState>, Subscription) {
         let saved = saved_family(fonts, target);
-        let items = font_items(target.default_label(language), saved);
-        let selected = items
-            .iter()
-            .position(|item| item.family.as_str() == saved)
-            .unwrap_or(0);
+        let (items, selected) = font_items(target.default_label(language), saved);
         let select = cx.new(|cx| {
-            SelectState::new(
-                SearchableVec::new(items),
-                Some(gpui_kit::component::IndexPath::new(selected)),
-                window,
-                cx,
-            )
-            .searchable(true)
+            SelectState::new(items, Some(choice_index(selected)), window, cx).searchable(true)
         });
         let owner = owner.clone();
         let subscription = cx.subscribe_in(
             &select,
             window,
-            move |_this, _select, event: &SelectEvent<SearchableVec<FontItem>>, _window, cx| {
+            move |_this, _select, event: &SelectEvent<ChoiceList<FontItem>>, _window, cx| {
                 let SelectEvent::Confirm(family) = event;
                 let _ = owner.update(cx, |owner, cx| {
                     let mut next = owner.fonts.value.clone();
@@ -149,11 +198,8 @@ impl SettingsWindowView {
             let saved = saved_family(fonts, target);
             select.update(cx, |select, cx| {
                 if language_changed {
-                    select.set_items(
-                        SearchableVec::new(font_items(target.default_label(language), saved)),
-                        window,
-                        cx,
-                    );
+                    let (items, _) = font_items(target.default_label(language), saved);
+                    select.set_items(items, window, cx);
                 }
                 if select.selected_value().map(|v| v.as_str()) != Some(saved) {
                     select.set_selected_value(&saved.into(), window, cx);
@@ -162,115 +208,125 @@ impl SettingsWindowView {
         }
     }
 
-    pub(super) fn settings_fonts_content(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(owner_state) = owner_state(&self.owner, cx) else {
-            return div().into_any_element();
+    pub(super) fn settings_fonts_items(&self, cx: &App) -> Vec<SettingItem> {
+        let Some(state) = owner_state(&self.owner, cx) else {
+            return Vec::new();
         };
-        let language = owner_state.language;
-        let pending = owner_state.fonts.pending;
-        settings_stack()
-            .child(
-                settings_inline()
-                    .flex_nowrap()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(visual::SPACE_1))
-                            .min_w_0()
-                            .child(tr(language, "字体", "Fonts"))
-                            .child(help_tooltip(
-                                "fonts-help",
-                                tr(
-                                    language,
-                                    "卡片可跟随界面字体，悬停预览可跟随卡片字体。三处字号独立设置。",
-                                    "Cards can follow the interface font, and hover previews can follow the card font. Font sizes are set separately.",
-                                ),
-                            )),
-                    )
-                    .child(
-                        Button::new("reset-fonts")
-                            .flex_shrink_0()
-                            .label(tr(language, "恢复默认", "Reset to defaults"))
-                            .h(px(visual::CONTROL_HEIGHT))
-                            .ghost()
-                            .disabled(pending)
-                            .on_click({
-                                let owner = self.owner.clone();
-                                move |_, _, cx| {
-                                    let _ = owner.update(cx, |owner, cx| {
-                                        owner.save_fonts(FontPreference::default(), cx);
-                                    });
-                                }
-                            }),
-                    ),
+        let language = state.language;
+        let pending = state.fonts.pending;
+        let fonts = &state.fonts.value;
+        let roles = [
+            (
+                FontPickerTarget::Ui,
+                self.ui_font_select.clone(),
+                self.ui_font_size.input.clone(),
+            ),
+            (
+                FontPickerTarget::Card,
+                self.card_font_select.clone(),
+                self.card_font_size.input.clone(),
+            ),
+            (
+                FontPickerTarget::Preview,
+                self.preview_font_select.clone(),
+                self.preview_font_size.input.clone(),
+            ),
+        ];
+        let owner = self.owner.clone();
+        let can_reset = !pending && *fonts != FontPreference::default();
+        let terms = roles.each_ref().map(|(role, ..)| role.labels());
+        vec![
+            SettingItem::render(move |options, window, cx| {
+                let owner = owner.clone();
+                // Kit's group title is text-only. Anchor the action to its line above
+                // the 1 rem surface padding and 0.5 rem title gap.
+                let reset = Button::new("reset-fonts")
+                    .absolute()
+                    .right(rems(-1.))
+                    .top(rems(-2.875))
+                    .h(rems(1.5))
+                    .ghost()
+                    .xsmall()
+                    .icon(AssetIcon::RotateCcw)
+                    .label(tr(language, "恢复默认", "Reset to defaults"))
+                    .disabled(!can_reset || options.is_disabled())
+                    .on_click(move |_, _, cx| {
+                        let _ = owner.update(cx, |owner, cx| {
+                            owner.save_fonts(FontPreference::default(), cx);
+                        });
+                    });
+                v_flex()
+                    .relative()
+                    .w_full()
+                    .gap_4()
+                    .child(reset)
+                    .children(roles.iter().map(|&(role, ref select, ref input)| {
+                        let [
+                            (font_zh, font_en),
+                            (size_zh, size_en),
+                            (sample_zh, sample_en),
+                        ] = role.labels();
+                        let font_label = tr(language, font_zh, font_en);
+                        let sample = tr(language, sample_zh, sample_en);
+                        let size_label = tr(language, size_zh, size_en);
+                        let input =
+                            settings_common::draft_state(input, options.is_disabled(), window, cx);
+                        settings_form(options)
+                            .child(
+                                Field::new()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .label_fn(move |_, cx| role.label(font_label, sample, cx))
+                                    .child(
+                                        form_control(Select::new(select), options.size())
+                                            .w_full()
+                                            .min_w_0()
+                                            .disabled(options.is_disabled())
+                                            .accessibility_label(font_label)
+                                            .empty(move |_, _| {
+                                                list_surface::search_empty(tr(
+                                                    language,
+                                                    "没有匹配的字体",
+                                                    "No matching fonts",
+                                                ))
+                                            })
+                                            .search_placeholder(tr(
+                                                language,
+                                                "搜索字体",
+                                                "Search fonts",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                Field::new()
+                                    .flex_none()
+                                    .w(rems(11.))
+                                    .label(format!("{size_label} · px"))
+                                    .child(
+                                        form_control(NumberInput::new(&input), options.size())
+                                            .w_full()
+                                            .accessibility_label(size_label)
+                                            .disabled(options.is_disabled()),
+                                    ),
+                            )
+                    }))
+            })
+            .keywords(
+                terms
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|(zh, en)| [zh, en])
+                    .chain([
+                        "px",
+                        "字体预览",
+                        "Font preview",
+                        "恢复默认",
+                        "Reset to defaults",
+                        "重置字体",
+                        "Reset fonts",
+                    ]),
             )
-            .child(self.font_group(
-                tr(language, "界面字体", "Interface font"),
-                &self.ui_font_select,
-                &self.ui_font_size,
-                pending,
-                cx,
-            ))
-            .child(self.font_group(
-                tr(language, "卡片字体", "Card font"),
-                &self.card_font_select,
-                &self.card_font_size,
-                pending,
-                cx,
-            ))
-            .child(self.font_group(
-                tr(language, "预览字体", "Preview font"),
-                &self.preview_font_select,
-                &self.preview_font_size,
-                pending,
-                cx,
-            ))
-            .into_any_element()
-    }
-
-    /// 字体下拉与字号同一行：下拉占满剩余宽度，步进器靠右固定宽（三位数 + `px`）。
-    fn font_group(
-        &self,
-        label: &'static str,
-        select: &Entity<FontSelectState>,
-        size_input: &settings_window::BoundedNumberInput,
-        disabled: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let language = self.language;
-        settings_field(label).child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(visual::SPACE_2))
-                .child(
-                    Select::new(select)
-                        .w_full()
-                        .h(px(visual::CONTROL_HEIGHT_LARGE))
-                        .disabled(disabled)
-                        .accessibility_label(label)
-                        .search_placeholder(tr(language, "搜索字体", "Search fonts")),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(visual::FONT_SIZE_STEPPER_WIDTH))
-                        .child(settings_number_field(
-                            NumberInput::new(size_input.input())
-                                .accessibility_label(label)
-                                .suffix(
-                                    div()
-                                        .text_size(px(visual::TEXT_SMALL))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("px"),
-                                ),
-                            disabled,
-                        )),
-                ),
-        )
+            .disabled(pending),
+        ]
     }
 }

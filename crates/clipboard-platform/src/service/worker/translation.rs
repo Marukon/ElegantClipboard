@@ -1,5 +1,6 @@
 use super::{Event, Worker};
 use crate::{
+    credentials,
     service::{
         TranslationCommand, TranslationEvent, TranslationSource, capture::lock_capture_state,
         file_actions::plain_text_for_copy,
@@ -19,8 +20,9 @@ use std::{
 };
 
 pub(in crate::service) struct TranslationWorker {
-    config: TranslationConfig,
-    settings: SettingsRepository,
+    config: Arc<TranslationConfig>,
+    pub(super) settings: SettingsRepository,
+    credentials_available: bool,
     running: Option<Running>,
     stop: Arc<AtomicBool>,
 }
@@ -36,22 +38,50 @@ enum Input {
     Test,
 }
 
+#[cfg(unix)]
+pub(super) fn wait_for_copy_keys(
+    shortcut: &str,
+    focused: &impl Fn() -> bool,
+) -> Result<(), TranslationError> {
+    use crate::desktop;
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while desktop::modifiers_pressed() || desktop::shortcut_trigger_held(shortcut) {
+        if Instant::now() >= deadline {
+            return Err(TranslationError::SelectionChanged);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    if !focused() {
+        return Err(TranslationError::SelectionChanged);
+    }
+    Ok(())
+}
+
 impl TranslationWorker {
     pub(in crate::service) fn new(
         config: TranslationConfig,
         settings: SettingsRepository,
         stop: Arc<AtomicBool>,
+        credentials_available: bool,
     ) -> Self {
         Self {
-            config,
+            config: Arc::new(config),
             settings,
+            credentials_available,
             running: None,
             stop,
         }
     }
 
+    pub(super) fn busy(&self) -> bool {
+        self.running.is_some()
+    }
+
     pub(super) fn reset(&mut self) {
-        self.config = TranslationConfig::default();
+        self.config = Arc::default();
+        self.credentials_available = true;
     }
 }
 
@@ -60,9 +90,10 @@ impl Worker {
         match command {
             TranslationCommand::Configure(config) => {
                 let result = (|| {
-                    ensure!(self.translation.running.is_none(), TranslationError::Busy);
+                    ensure!(!self.translation.busy(), TranslationError::Busy);
+                    ensure!(self.translation.credentials_available, credentials::BLOCKED);
                     config.save(&self.translation.settings)?;
-                    self.translation.config = (*config).clone();
+                    self.translation.config = Arc::new((*config).clone());
                     Ok(config)
                 })();
                 self.send_event(Event::Translation(TranslationEvent::Configured(
@@ -90,12 +121,18 @@ impl Worker {
         id: u64,
         source: TranslationSource,
     ) -> Result<(), TranslationError> {
-        if self.translation.running.is_some() {
+        if self.translation.busy() {
             return Err(TranslationError::Busy);
         }
         let config = &self.translation.config;
-        if !config.enabled && !matches!(source, TranslationSource::Test) {
+        if !self.translation.credentials_available
+            || (!config.enabled && !matches!(source, TranslationSource::Test))
+        {
             return Err(TranslationError::Disabled);
+        }
+        if let Err(error) = config.check_credentials(&self.translation.settings) {
+            let _ = self.send_event(Event::BackgroundError(format!("翻译已暂停：{error}")));
+            return Err(TranslationError::MissingCredentials);
         }
         let history = matches!(source, TranslationSource::History(_));
         let input = match source {
@@ -120,6 +157,7 @@ impl Worker {
             TranslationSource::Test => Input::Test,
         };
         let config = config.clone();
+        let capture = self.state.clone();
         let stop = self.translation.stop.clone();
         let events = self.events.clone();
         let task = thread::Builder::new()
@@ -128,11 +166,19 @@ impl Worker {
                 if stop.load(Ordering::Acquire) {
                     return Err(TranslationError::Disabled);
                 }
-                // PRIMARY can outlive the highlighted widget on X11. Show it before any upload.
-                let preview = cfg!(target_os = "linux") && matches!(input, Input::Selection(_));
+                // PRIMARY can outlive a highlight. AppKit cannot attest to a copy's writer.
+                let mut preview = cfg!(target_os = "linux") && matches!(input, Input::Selection(_));
                 let text = match input {
                     Input::Text(text) => text,
-                    Input::Selection(target) => read_selection(target)?,
+                    Input::Selection(target) => read_selection(target, |focused| {
+                        preview |= cfg!(target_os = "macos");
+                        super::selection_copy::read(
+                            target,
+                            &capture,
+                            &config.selection_shortcut,
+                            || !stop.load(Ordering::Acquire) && focused(),
+                        )
+                    })?,
                     Input::Test => return config.translate("Hello").map(Some),
                 };
                 if text.trim().is_empty() {
@@ -144,19 +190,26 @@ impl Worker {
                         bytes: true,
                     });
                 }
-                if !history {
+                if stop.load(Ordering::Acquire) {
+                    return Err(TranslationError::Disabled);
+                }
+                let publish = |text| {
                     events
                         .send_blocking(Event::Translation(TranslationEvent::SourceReady {
                             id,
-                            text: text.clone(),
+                            text,
                         }))
-                        .map_err(|_| TranslationError::Disabled)?;
-                }
+                        .map_err(|_| TranslationError::Disabled)
+                };
                 if preview {
+                    publish(text)?;
                     return Ok(None);
                 }
-                if stop.load(Ordering::Acquire) {
-                    return Err(TranslationError::Disabled);
+                if !history {
+                    publish(text.clone())?;
+                    if stop.load(Ordering::Acquire) {
+                        return Err(TranslationError::Disabled);
+                    }
                 }
                 config.translate(&text).map(Some)
             })

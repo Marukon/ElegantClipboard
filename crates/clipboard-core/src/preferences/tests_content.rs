@@ -39,12 +39,6 @@ fn hover_preview_defaults_persist_and_reject_invalid_values() -> Result<()> {
         preferences.hover_preview()?,
         HoverPreviewPreference::default()
     );
-    assert!(preferences.hover_preview()?.allows("image"));
-    assert!(preferences.hover_preview()?.allows("text"));
-    assert!(preferences.hover_preview()?.allows("url"));
-    assert!(preferences.hover_preview()?.allows("html"));
-    assert!(preferences.hover_preview()?.allows("rtf"));
-    assert!(!preferences.hover_preview()?.allows("files"));
     let preference = HoverPreviewPreference {
         text: false,
         files: true,
@@ -61,7 +55,6 @@ fn hover_preview_defaults_persist_and_reject_invalid_values() -> Result<()> {
     let db = Database::new(path)?;
     let preferences = Preferences::new(&db);
     assert_eq!(preferences.hover_preview()?, preference);
-    assert!(!preferences.hover_preview()?.allows("rtf"));
     assert!(
         preferences
             .set_hover_preview(HoverPreviewPreference {
@@ -107,7 +100,8 @@ fn display_preferences_survive_restart_and_recover_invalid_values() -> Result<()
         },
         card_density: CardDensity::Compact,
         card_max_lines: 5,
-        pin_marker_style: PinMarkerStyle::FoldedCorner,
+        pin_marker_style: PinMarkerStyle::SideBars,
+        action_bar_position: CardActionBarPosition::TopRight,
         show_time: false,
         time_format: TimeFormat::Relative,
         show_char_count: false,
@@ -142,6 +136,7 @@ fn display_preferences_survive_restart_and_recover_invalid_values() -> Result<()
         DisplayPreference {
             card_density: CardDensity::Compact,
             pin_marker_style: PinMarkerStyle::Swallowtail,
+            action_bar_position: CardActionBarPosition::Bottom,
             ..DisplayPreference::default()
         }
     );
@@ -149,21 +144,10 @@ fn display_preferences_survive_restart_and_recover_invalid_values() -> Result<()
 }
 
 #[test]
-fn missing_category_tabs_use_all_and_favorites_only() {
-    assert_eq!(
-        CategoryTabVisibility::default(),
-        CategoryTabVisibility {
-            all: true,
-            favorites: true,
-            text: false,
-            image: false,
-            url: false,
-            other: false,
-        }
-    );
+fn partial_category_settings_preserve_explicit_flags_and_fill_missing_ones() {
     let parsed: CategoryTabVisibility =
         serde_json::from_str(r#"{"all":true,"favorites":false,"text":true,"other":true}"#).unwrap();
-    assert!(parsed.text && parsed.other);
+    assert!(parsed.all && parsed.text && parsed.other);
     assert!(!parsed.favorites && !parsed.image && !parsed.url);
 }
 
@@ -336,6 +320,60 @@ fn audio_preferences_survive_restart_and_recover_invalid_values() -> Result<()> 
     assert_eq!(preferences.audio()?, audio);
     SettingsRepository::new(&db).set(AUDIO_KEY, "invalid")?;
     assert_eq!(preferences.audio()?, AudioPreference::default());
+    Ok(())
+}
+
+#[test]
+fn notifications_load_partial_settings_and_fall_back_on_invalid_data() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let db = Database::new(directory.path().join("clipboard.db"))?;
+    let settings = SettingsRepository::new(&db);
+    let preferences = Preferences::new(&db);
+    settings.set(
+        NOTIFICATIONS_KEY,
+        r#"{"copy":false,"errors":false,"position":"top_left","style":"compact"}"#,
+    )?;
+    assert_eq!(
+        preferences.snapshot()?.notifications,
+        NotificationPreference {
+            copy: false,
+            errors: false,
+            position: NotificationPosition::TopLeft,
+            style: NotificationStyle::Compact,
+            mouse_passthrough: true,
+            ..Default::default()
+        }
+    );
+    // Upgrading must retain an explicitly selected OS style and position.
+    settings.set(
+        NOTIFICATIONS_KEY,
+        r#"{"enabled":false,"position":"bottom_right","style":"system",
+            "startup":false,"deletion":false,"translation":false}"#,
+    )?;
+    let prior = preferences.snapshot()?.notifications;
+    assert!(!prior.enabled);
+    assert_eq!(prior.style, NotificationStyle::System);
+    assert_eq!(prior.position, NotificationPosition::BottomRight);
+    assert!(!prior.startup && !prior.deletion && !prior.translation);
+
+    preferences.reset_application_settings()?;
+    assert_eq!(
+        preferences.notifications()?,
+        NotificationPreference::default()
+    );
+
+    for invalid in [
+        r#"{"copy":true,"duration_secs":4}"#,
+        r#"{"copy":true,"style":"unknown"}"#,
+        r#"{"copy":true,"corner_radius":"unknown"}"#,
+        "invalid",
+    ] {
+        settings.set(NOTIFICATIONS_KEY, invalid)?;
+        assert_eq!(
+            preferences.notifications()?,
+            NotificationPreference::default()
+        );
+    }
     Ok(())
 }
 

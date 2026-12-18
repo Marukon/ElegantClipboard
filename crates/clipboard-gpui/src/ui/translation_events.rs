@@ -9,9 +9,11 @@ pub(super) struct TranslationUi {
     pub revision: u64,
     pub saving: bool,
     pub settings_error: Option<String>,
+    pub shortcut_error: Option<String>,
     pub test_error: Option<TranslationError>,
     pub window: Option<AnyWindowHandle>,
     pub document: Option<TranslationDocument>,
+    window_opening: Option<u64>,
     request: Option<(u64, TranslationDestination)>,
     inline: HashMap<i64, InlineEntry>,
     next_id: u64,
@@ -61,15 +63,11 @@ impl TranslationUi {
         cx: &mut Context<ClipboardView>,
     ) -> Self {
         let (hotkey_sender, events) = async_channel::bounded(1);
-        let (hotkey, settings_error) = match register_shortcut(&config, &hotkey_sender) {
-            Ok(hotkey) => (hotkey, None),
-            Err(error) => (None, Some(error.to_string())),
-        };
         let main = window.window_handle();
         let hotkey_events = cx.spawn_in(window, async move |view, cx| {
             while let Ok(target) = events.recv().await {
                 if update_clipboard_window(&view, main, cx, |this, _, cx| {
-                    if !this.translation.busy() {
+                    if this.translation.hotkey.is_some() && !this.translation.busy() {
                         this.start_translation(TranslationSource::Selection(target), cx);
                     }
                 })
@@ -83,22 +81,58 @@ impl TranslationUi {
             config,
             revision: 0,
             saving: false,
-            settings_error,
+            settings_error: None,
+            shortcut_error: None,
             test_error: None,
             window: None,
             document: None,
+            window_opening: None,
             request: None,
             inline: HashMap::new(),
             next_id: 0,
-            hotkey,
+            hotkey: None,
             pending_hotkey: None,
             hotkey_sender,
             _hotkey_events: hotkey_events,
         }
     }
 
+    pub(super) fn set_shortcut_listening(&mut self, enabled: bool) -> anyhow::Result<()> {
+        self.shortcut_error = None;
+        self.hotkey = if enabled {
+            register_shortcut(&self.config, &self.hotkey_sender)?
+        } else {
+            None
+        };
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn check_shortcut(&mut self, language: LanguagePreference) -> Option<String> {
+        let error = self.hotkey.as_ref()?.take_error()?;
+        self.hotkey = None;
+        let hint = tr(
+            language,
+            "划词快捷键未启用，请检查桌面授权后重新保存翻译设置。",
+            "Selection shortcut unavailable. Check desktop permissions and save translation settings again.",
+        );
+        self.shortcut_error = Some(format!("{hint} {error}"));
+        Some(hint.to_owned())
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.saving || self.request.is_some()
+    }
+
+    pub(super) fn finish_window_open(&mut self) -> bool {
+        let Some(id) = self.window_opening.take() else {
+            return false;
+        };
+        // Finished can precede the native window, so the document outlives the request.
+        self.document
+            .as_ref()
+            .is_some_and(|document| document.id == id)
+            && !matches!(self.request, Some((pending, TranslationDestination::Window)) if pending != id)
     }
 
     pub(super) fn inline_for(&self, item: &DbClipboardItem) -> Option<&InlineTranslation> {
@@ -137,8 +171,12 @@ fn register_shortcut(
     config: &TranslationConfig,
     sender: &async_channel::Sender<(isize, u32)>,
 ) -> anyhow::Result<Option<Hotkey>> {
+    #[cfg(target_os = "linux")]
+    let start = Hotkey::start_selection;
+    #[cfg(not(target_os = "linux"))]
+    let start = Hotkey::start;
     active_shortcut(config)
-        .map(|shortcut| Hotkey::start(&HotkeyPreference::Shortcut(shortcut.into()), sender.clone()))
+        .map(|shortcut| start(&HotkeyPreference::Shortcut(shortcut.into()), sender.clone()))
         .transpose()
 }
 
@@ -148,9 +186,10 @@ impl ClipboardView {
         mut config: TranslationConfig,
         cx: &mut Context<Self>,
     ) {
-        if self.translation.busy() {
+        if self.translation.busy() || self.global_shortcuts.pending {
             return;
         }
+        let listening = self.global_shortcuts.value;
         let state = &mut self.translation;
         let result = (|| -> anyhow::Result<()> {
             if config.enabled
@@ -161,8 +200,9 @@ impl ClipboardView {
                     &config.selection_shortcut,
                 )?;
             }
-            let replacement = (active_shortcut(&config) != active_shortcut(&state.config)
-                || (state.hotkey.is_none() && active_shortcut(&config).is_some()))
+            let replacement = (listening
+                && (active_shortcut(&config) != active_shortcut(&state.config)
+                    || (state.hotkey.is_none() && active_shortcut(&config).is_some())))
             .then(|| register_shortcut(&config, &state.hotkey_sender))
             .transpose()?;
             self.service
@@ -210,9 +250,9 @@ impl ClipboardView {
                     Some((
                         *row,
                         item.content_hash.clone(),
-                        self.translation.inline_for(item).is_none_or(|state| {
-                            state.height() != InlineTranslation::Loading.height()
-                        }),
+                        self.translation
+                            .inline_for(item)
+                            .is_none_or(|state| matches!(state, InlineTranslation::Ready(_))),
                     )),
                 )
             }
@@ -228,6 +268,12 @@ impl ClipboardView {
                 self.translation.request = Some((id, destination));
                 if destination == TranslationDestination::Test {
                     self.translation.test_error = None;
+                } else if destination == TranslationDestination::Window
+                    && self.translation.window.is_none()
+                {
+                    // A superseded, not-yet-shown selection must stay discarded even if
+                    // reading the next selection fails before it produces SourceReady.
+                    self.translation.document = None;
                 }
                 if let Some((row, hash, resized)) = inline {
                     self.translation.inline.insert(
@@ -245,7 +291,7 @@ impl ClipboardView {
                     }
                 }
             }
-            Err(error) => Self::show_desktop_notice(error.to_string(), cx),
+            Err(error) => Notice::Error.show_desktop_notice(error.to_string(), cx),
         }
         cx.notify();
     }
@@ -289,7 +335,7 @@ impl ClipboardView {
                 translated,
             }))
         {
-            Self::show_desktop_notice(error.to_string(), cx);
+            Notice::Error.show_desktop_notice(error.to_string(), cx);
         }
     }
 
@@ -307,6 +353,7 @@ impl ClipboardView {
                     Ok(config) => {
                         if let Some(replacement) = replacement {
                             self.translation.hotkey = replacement;
+                            self.translation.shortcut_error = None;
                         }
                         self.translation.config = *config;
                         if !self.translation.config.enabled && !self.translation.inline.is_empty() {
@@ -316,7 +363,7 @@ impl ClipboardView {
                         self.translation.revision = self.translation.revision.wrapping_add(1);
                         self.translation.settings_error = None;
                         self.translation.test_error = None;
-                        Self::show_desktop_notice(
+                        Notice::Activity.show_desktop_notice(
                             tr(
                                 self.language,
                                 "翻译设置已保存",
@@ -337,7 +384,11 @@ impl ClipboardView {
                     original: text.into(),
                     status: TranslationStatus::Loading,
                 });
-                self.show_translation_window(window, cx);
+                // The popup observes the live document. A newer selection can use the
+                // same pending window without starting a second native open.
+                if self.translation.window_opening.replace(id).is_none() {
+                    self.show_translation_window(window, cx);
+                }
             }
             TranslationEvent::Finished { id, result } => {
                 let Some((_, destination)) = self
@@ -347,6 +398,7 @@ impl ClipboardView {
                 else {
                     return false;
                 };
+                let complete = tr(self.language, "翻译完成", "Translation complete");
                 if let TranslationDestination::History(row) = destination {
                     let dragging = self.card_drag_active(cx);
                     if let Some(entry) = self
@@ -367,7 +419,12 @@ impl ClipboardView {
                             }
                             Err(error) => InlineTranslation::Failed(error),
                         };
-                        let resized = state.height() != entry.state.height();
+                        // A response replaces Loading. Only a translation adds a text body;
+                        // the failure/retry header fits the same space as the spinner.
+                        let resized = matches!(state, InlineTranslation::Ready(_));
+                        if resized {
+                            Notice::Translation.show_desktop_notice(complete, cx);
+                        }
                         if resized && dragging {
                             entry.pending_layout = Some(state);
                         } else {
@@ -380,7 +437,7 @@ impl ClipboardView {
                 } else if destination == TranslationDestination::Test {
                     self.translation.test_error = result.err();
                     if self.translation.test_error.is_none() {
-                        Self::show_desktop_notice(
+                        Notice::Activity.show_desktop_notice(
                             tr(self.language, "翻译测试成功", "Translation test succeeded"),
                             cx,
                         );
@@ -392,20 +449,22 @@ impl ClipboardView {
                     .filter(|document| document.id == id)
                 {
                     document.status = match result {
-                        Ok(Some(text)) => TranslationStatus::Ready(text),
+                        Ok(Some(text)) => {
+                            Notice::Translation.show_desktop_notice(complete, cx);
+                            TranslationStatus::Ready(text)
+                        }
                         Ok(None) => TranslationStatus::Preview,
                         Err(error) => TranslationStatus::Failed(error),
                     };
                 } else if let Err(error) = result {
-                    Self::show_desktop_notice(translation_error(self.language, error), cx);
+                    Notice::Error.show_desktop_notice(translation_error(self.language, error), cx);
                 }
             }
-            TranslationEvent::Copied(result) => Self::show_desktop_notice(
-                result
-                    .err()
-                    .unwrap_or_else(|| tr(self.language, "已复制文本", "Text copied").into()),
-                cx,
-            ),
+            TranslationEvent::Copied(result) => match result {
+                Ok(()) => Notice::Copy
+                    .show_desktop_notice(tr(self.language, "已复制文本", "Text copied"), cx),
+                Err(error) => Notice::Error.show_desktop_notice(error, cx),
+            },
         }
         true
     }
@@ -416,6 +475,10 @@ pub(super) fn translation_error(language: LanguagePreference, error: Translation
         TranslationError::Disabled => ("翻译尚未开启", "Translation is disabled"),
         TranslationError::Busy => ("翻译正在进行", "A translation is already running"),
         TranslationError::NoText => ("没有可翻译的选中文本", "No selected text to translate"),
+        TranslationError::SelectionUnavailable if crate::capabilities::wayland_session() => (
+            "无法读取 Wayland 主选区，请确认桌面支持 data-control 且应用公开了选中文本。",
+            "Cannot read the Wayland primary selection. Check that the desktop supports data-control and the app exposes selected text.",
+        ),
         TranslationError::SelectionUnavailable => (
             "无法读取选区，请检查应用支持或辅助功能权限",
             "Cannot read the selection; check app support and accessibility permission",
@@ -443,6 +506,10 @@ pub(super) fn translation_error(language: LanguagePreference, error: Translation
         TranslationError::InvalidEndpoint => {
             ("翻译服务地址无效", "Invalid translation service URL")
         }
+        TranslationError::InvalidModel => (
+            "请检查 Gemini 模型 ID 是否有效，并与接口地址中的模型一致",
+            "Check the Gemini model ID and the model in the endpoint",
+        ),
         TranslationError::InvalidProxy => ("翻译代理地址无效", "Invalid translation proxy address"),
         TranslationError::InvalidLanguages => (
             "请指定有效且不同的源语言和目标语言",
